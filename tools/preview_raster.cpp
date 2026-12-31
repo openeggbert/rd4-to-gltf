@@ -19,6 +19,10 @@ struct Light {
     float position[4];      // w 0: the direction towards the light
     float direction[3];     // of a spot, from the light
     float colour[3], cosInner, cosOuter;
+    float view[12];         // the camera's space to the shadow map: x, y in texels and the depth
+    float shadow, slack;    // how much of the light a shadow takes away
+    int32_t size, perspective;
+    const float* map;
 };
 struct Lighting {
     float ambient[3], environment[3];
@@ -38,6 +42,21 @@ float dot(V a, V b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 V unit(V a) {
     float l = std::sqrt(dot(a, a));
     return l > 0 ? a * (1 / l) : a;
+}
+
+float lit(const Light& g, V p) {
+    if (!g.map) return 1;
+    const float* m = g.view;
+    float x = m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3], y = m[4] * p.x + m[5] * p.y + m[6] * p.z + m[7],
+          z = m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11];
+    if (g.perspective) {
+        if (z <= 0) return 1;
+        x = x / z * g.size / 2, y = y / z * g.size / 2;
+    }
+    int ix = int(std::floor(x + g.size / 2.f)), iy = int(std::floor(y + g.size / 2.f)), hidden = 0;
+    if (ix < 0 || iy < 0 || ix >= g.size || iy >= g.size) return 1;
+    hidden = g.map[size_t(iy) * g.size + ix] < z - g.slack;
+    return 1 - g.shadow * hidden;
 }
 
 int wrap(int i, int n, int mode) {
@@ -92,7 +111,9 @@ void draw(Canvas* cv, const float* screen, const float* eye, const float* normal
         int y0 = std::max(0, int(std::ceil(std::min({a[1], b[1], c[1]}) - 0.5f)));
         int y1 = std::min(cv->height - 1, int(std::floor(std::max({a[1], b[1], c[1]}) - 0.5f)));
         auto at = [&](const float* p, int k) { return V{p[3 * size_t(id[k])], p[3 * size_t(id[k]) + 1], p[3 * size_t(id[k]) + 2]}; };
-        V tangent{}, bitangent{};
+        V tangent{}, bitangent{}, across = at(eye, 1) - at(eye, 0), along = at(eye, 2) - at(eye, 0);
+        V flat = unit(V{across.y * along.z - across.z * along.y, across.z * along.x - across.x * along.z,
+                        across.x * along.y - across.y * along.x});
         if (m->normal.data && uv) {
             V e1 = at(eye, 1) - at(eye, 0), e2 = at(eye, 2) - at(eye, 0);
             const float *p = uv + 2 * size_t(id[0]), *q = uv + 2 * size_t(id[1]), *r = uv + 2 * size_t(id[2]);
@@ -151,6 +172,7 @@ void draw(Canvas* cv, const float* screen, const float* eye, const float* normal
                         float cosine = -dot(l, V{g.direction[0], g.direction[1], g.direction[2]});
                         strength = std::clamp((cosine - g.cosOuter) / std::max(g.cosInner - g.cosOuter, 1e-4f), 0.f, 1.f);
                     }
+                    strength *= lit(g, p + flat * (dot(flat, l) > 0 ? g.slack : -g.slack));
                     float nl = std::max(dot(n, l), 0.f) * strength;
                     if (nl <= 0) continue;
                     float hl = std::pow(std::max(dot(n, unit(l + view)), 0.f), shiny) * m->highlight * strength;
@@ -163,6 +185,32 @@ void draw(Canvas* cv, const float* screen, const float* eye, const float* normal
                     cv->depth[i] = depth, cv->alpha[i] = 1;
                     std::copy_n(out, 3, &cv->colour[i * 3]);
                 }
+            }
+    }
+}
+
+// The nearest depths of triangles given in a shadow map's texels and depths.
+void shadow(float* map, int size, int perspective, const float* at, const uint32_t* indices, int count) {
+    for (int t = 0; t < count; ++t) {
+        const float* p[3];
+        for (int k = 0; k < 3; ++k) p[k] = at + 3 * size_t(indices[3 * size_t(t) + k]);
+        const float *a = p[0], *b = p[1], *c = p[2];
+        if (!(a[2] > 0 && b[2] > 0 && c[2] > 0)) continue;
+        double area = double(b[0] - a[0]) * (c[1] - a[1]) - double(b[1] - a[1]) * (c[0] - a[0]);
+        if (area == 0) continue;
+        int x0 = std::max(0, int(std::ceil(std::min({a[0], b[0], c[0]}) - 0.5f)));
+        int x1 = std::min(size - 1, int(std::floor(std::max({a[0], b[0], c[0]}) - 0.5f)));
+        int y0 = std::max(0, int(std::ceil(std::min({a[1], b[1], c[1]}) - 0.5f)));
+        int y1 = std::min(size - 1, int(std::floor(std::max({a[1], b[1], c[1]}) - 0.5f)));
+        for (int y = y0; y <= y1; ++y)
+            for (int x = x0; x <= x1; ++x) {
+                double px = x + 0.5, py = y + 0.5;
+                double l0 = ((b[0] - px) * (c[1] - py) - (b[1] - py) * (c[0] - px)) / area;
+                double l1 = ((c[0] - px) * (a[1] - py) - (c[1] - py) * (a[0] - px)) / area, l2 = 1 - l0 - l1;
+                if (l0 < 0 || l1 < 0 || l2 < 0) continue;
+                float z = float(perspective ? 1 / (l0 / a[2] + l1 / b[2] + l2 / c[2]) : l0 * a[2] + l1 * b[2] + l2 * c[2]);
+                float& m = map[size_t(y) * size + x];
+                m = std::min(m, z);
             }
     }
 }

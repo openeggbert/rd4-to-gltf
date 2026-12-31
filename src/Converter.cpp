@@ -333,7 +333,9 @@ private:
         j["color"] = strongest > 0 ? c * (1 / strongest) : V3{1, 1, 1};
         // Ray Dream's light does not fade with the distance: the strength is the one at the scene.
         double distance = std::max(length(world(o).translation - centre()), 1e-3);
-        if (k->tag != "dist") j["extras"]["distance"] = distance;
+        Json& original = j["extras"]["rayDream"];
+        original["shadow"] = k->integer("shdw", 1) ? std::clamp(k->number("shad", 1), 0.0, 1.0) : 0.0;
+        if (k->tag != "dist") original["distance"] = distance;
         if (k->tag == "dist") {
             j["type"] = "directional", j["intensity"] = strongest * kPi;
         } else if (k->tag == "spot") {

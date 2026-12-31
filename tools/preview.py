@@ -23,7 +23,9 @@ class Material(ctypes.Structure):
 
 class Light(ctypes.Structure):
     _fields_ = [('position', ctypes.c_float * 4), ('direction', ctypes.c_float * 3), ('colour', ctypes.c_float * 3),
-                ('cosInner', ctypes.c_float), ('cosOuter', ctypes.c_float)]
+                ('cosInner', ctypes.c_float), ('cosOuter', ctypes.c_float), ('view', ctypes.c_float * 12),
+                ('shadow', ctypes.c_float), ('slack', ctypes.c_float), ('size', ctypes.c_int32),
+                ('perspective', ctypes.c_int32), ('map', ctypes.c_void_p)]
 
 
 class Lighting(ctypes.Structure):
@@ -148,7 +150,49 @@ def material(g, m, keep):
     return out
 
 
-def render(g, size, time=0.0, camera=None, samples=3, lit=True):
+def shadow_map(light, points, calls, keep, size=1500):
+    """Fills in what the rasteriser needs to know which points a light reaches."""
+    if light.shadow <= 0:
+        return
+    spot = light.position[3] != 0
+    towards = np.array(light.position[:3])
+    z = np.array(light.direction[:]) if spot and light.cosOuter > -1 else points.mean(0) - towards if spot else -towards
+    z = z / np.linalg.norm(z)
+    x = np.cross([0, 1, 0] if abs(z[1]) < 0.9 else [1, 0, 0], z)
+    x /= np.linalg.norm(x)
+    axes = np.stack([x, np.cross(z, x), z])
+    p = (points - (towards if spot else 0)) @ axes.T
+    if spot:
+        front = p[p[:, 2] > 1e-3]
+        if not len(front):
+            return
+        k = np.abs(front[:, :2] / front[:, 2:]).max()
+        scale, move = 1 / max(min(k, 3), 1e-3), -axes @ towards
+        light.slack = 4e-3 * float(np.median(front[:, 2])) / scale
+    else:
+        low, high = p.min(0), p.max(0)
+        half = (high - low)[:2].max() / 2 * 1.01
+        scale, move = size / 2 / half, -(low + high) / 2
+        move[2] = 1 - low[2]
+        light.slack = 3 * half / size * 2
+    m = np.concatenate([axes, move[:, None]], 1)
+    m[:2] *= scale
+    light.view[:] = list(m.ravel())
+    light.size, light.perspective = size, spot
+    depth = np.full(size * size, 1e30, np.float32)
+    for eye, index in calls:
+        q = (eye @ m[:, :3].T + m[:, 3]).astype(np.float32)
+        if spot:
+            q[:, :2] *= size / 2 / np.maximum(q[:, 2:], 1e-6)
+        q[:, :2] += size / 2
+        q = np.ascontiguousarray(q)
+        LIB.shadow(depth.ctypes.data_as(ctypes.c_void_p), size, int(spot), q.ctypes.data_as(ctypes.c_void_p),
+                   index.ctypes.data_as(ctypes.c_void_p), index.size // 3)
+    light.map = depth.ctypes.data
+    keep.append(depth)
+
+
+def render(g, size, time=0.0, camera=None, samples=3, lit=True, shadows=True):
     """An RGBA array (0..1, not premultiplied) of size (width, height)."""
     global LIB
     LIB = LIB or raster()
@@ -187,16 +231,18 @@ def render(g, size, time=0.0, camera=None, samples=3, lit=True):
             out.position[:] = list(-direction) + [0]
         else:
             out.position[:] = list(m[:3, 3]) + [1]
-            strength /= max(l.get('extras', {}).get('distance', 1) ** 2, 1e-9)
+            strength /= max(l.get('extras', {}).get('rayDream', {}).get('distance', 1) ** 2, 1e-9)
             if l['type'] == 'spot':
                 out.cosInner, out.cosOuter = math.cos(l['spot']['innerConeAngle']), math.cos(l['spot']['outerConeAngle'])
         out.colour[:] = list(srgb(np.array(l['color']) * strength))
+        out.shadow = l.get('extras', {}).get('rayDream', {}).get('shadow', 1)
         lighting.count += 1
     if not lit:
         lighting.ambient[:] = [1, 1, 1]
     keep, materials = [], {}
     canvas = ctypes.c_void_p(LIB.canvas(w, h))
     pointer = lambda a: a.ctypes.data_as(ctypes.c_void_p)
+    calls = []
     for i, n in enumerate(g.nodes):
         if 'mesh' not in n:
             continue
@@ -216,22 +262,27 @@ def render(g, size, time=0.0, camera=None, samples=3, lit=True):
             normals = (nor @ np.linalg.inv(m[:3, :3])).astype(np.float32)
             length = np.linalg.norm(normals, axis=1, keepdims=True)
             normals = normals / np.maximum(length, 1e-20)
-            depth = -eye[:, 2]
-            k = np.ones_like(depth) if ortho else np.maximum(depth, 1e-6)
-            screen = np.empty((len(eye), 4), np.float32)
-            screen[:, 0] = w / 2 + eye[:, 0] / k / half * h / 2
-            screen[:, 1] = h / 2 - eye[:, 1] / k / half * h / 2
-            screen[:, 2] = depth if ortho else -1 / k
-            screen[:, 3] = 1 if ortho else np.where(depth > 1e-3, depth, 0)
             index = g.accessor(p['indices']).astype(np.uint32)[:, 0]
             if det < 0:
                 index = index.reshape(-1, 3)[:, ::-1]
-            index = np.ascontiguousarray(index)
-            uv = np.ascontiguousarray(g.accessor(p['attributes']['TEXCOORD_0'])) if 'TEXCOORD_0' in p['attributes'] else None
+            calls.append((eye, normals, np.ascontiguousarray(index), p))
             if p['material'] not in materials:
                 materials[p['material']] = material(g, g.json['materials'][p['material']], keep)
-            LIB.draw(canvas, pointer(screen), pointer(eye), pointer(np.ascontiguousarray(normals, np.float32)), pointer(uv) if uv is not None else None,
-                     pointer(index), index.size // 3, ctypes.byref(materials[p['material']]), ctypes.byref(lighting))
+    if shadows and calls:
+        points = np.concatenate([c[0] for c in calls])
+        for k in range(lighting.count):
+            shadow_map(lighting.lights[k], points, [(c[0], c[2]) for c in calls if not materials[c[3]['material']].blend], keep)
+    for eye, normals, index, p in calls:
+        depth = -eye[:, 2]
+        k = np.ones_like(depth) if ortho else np.maximum(depth, 1e-6)
+        screen = np.empty((len(eye), 4), np.float32)
+        screen[:, 0] = w / 2 + eye[:, 0] / k / half * h / 2
+        screen[:, 1] = h / 2 - eye[:, 1] / k / half * h / 2
+        screen[:, 2] = depth if ortho else -1 / k
+        screen[:, 3] = 1 if ortho else np.where(depth > 1e-3, depth, 0)
+        uv = np.ascontiguousarray(g.accessor(p['attributes']['TEXCOORD_0'])) if 'TEXCOORD_0' in p['attributes'] else None
+        LIB.draw(canvas, pointer(screen), pointer(eye), pointer(np.ascontiguousarray(normals, np.float32)), pointer(uv) if uv is not None else None,
+                 pointer(index), index.size // 3, ctypes.byref(materials[p['material']]), ctypes.byref(lighting))
     out = np.empty((h, w, 4), np.float32)
     LIB.resolve(canvas, pointer(out))
     out = out.reshape(size[1], samples, size[0], samples, 4).mean((1, 3))
