@@ -1,6 +1,7 @@
 // A small PNG writer: adaptive row filters and deflate with dynamic Huffman codes.
 #include <algorithm>
 #include <array>
+#include <map>
 #include <numeric>
 
 #include "Image.hpp"
@@ -219,7 +220,48 @@ void chunk(std::vector<uint8_t>& out, const char* type, const std::vector<uint8_
     put32(out, ~c);
 }
 
+const std::vector<uint8_t> kSignature{0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+
 }  // namespace
+
+std::vector<uint8_t> encodePalettePng(const Image& img) {
+    if (img.channels < 3) return {};
+    // Colours that let something through first: only their opacity is written.
+    std::map<uint32_t, int> colours;
+    size_t pixels = size_t(img.width) * size_t(img.height), n = size_t(img.channels);
+    auto colour = [&](size_t i) {
+        const uint8_t* p = &img.data[i * n];
+        return uint32_t(n == 4 ? p[3] : 255) << 24 | uint32_t(p[0]) << 16 | uint32_t(p[1]) << 8 | p[2];
+    };
+    for (size_t i = 0; i < pixels; ++i)
+        if (colours.emplace(colour(i), 0).second && colours.size() > 256) return {};
+    std::vector<uint8_t> palette, opacity, raw;
+    int next = 0;
+    for (auto& [c, index] : colours) {
+        index = next++;
+        palette.insert(palette.end(), {uint8_t(c >> 16), uint8_t(c >> 8), uint8_t(c)});
+        if (c >> 24 != 255) opacity.push_back(uint8_t(c >> 24));
+    }
+    int depth = next <= 2 ? 1 : next <= 4 ? 2 : next <= 16 ? 4 : 8;
+    for (int y = 0; y < img.height; ++y) {
+        raw.push_back(0);
+        int held = 0, bits = 0;
+        for (int x = 0; x < img.width; ++x) {
+            held = held << depth | colours[colour(size_t(y) * size_t(img.width) + size_t(x))];
+            if ((bits += depth) == 8) raw.push_back(uint8_t(held)), held = 0, bits = 0;
+        }
+        if (bits) raw.push_back(uint8_t(held << (8 - bits)));
+    }
+    std::vector<uint8_t> out = kSignature, header;
+    put32(header, uint32_t(img.width)), put32(header, uint32_t(img.height));
+    header.insert(header.end(), {uint8_t(depth), 3, 0, 0, 0});
+    chunk(out, "IHDR", header);
+    chunk(out, "PLTE", palette);
+    if (!opacity.empty()) chunk(out, "tRNS", opacity);
+    chunk(out, "IDAT", zlib(raw));
+    chunk(out, "IEND", {});
+    return out;
+}
 
 std::vector<uint8_t> encodePng(const Image& img) {
     int bpp = img.channels;
@@ -253,7 +295,7 @@ std::vector<uint8_t> encodePng(const Image& img) {
         raw.push_back(uint8_t(bestFilter));
         raw.insert(raw.end(), best.begin(), best.end());
     }
-    std::vector<uint8_t> out{0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+    std::vector<uint8_t> out = kSignature;
     std::vector<uint8_t> header;
     put32(header, uint32_t(img.width)), put32(header, uint32_t(img.height));
     header.insert(header.end(), {8, uint8_t(img.channels == 1 ? 0 : img.channels == 3 ? 2 : 6), 0, 0, 0});

@@ -3,6 +3,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <stdexcept>
 
 #include "Gltf.hpp"
@@ -37,6 +38,21 @@ size_t Json::size() const {
     if (auto* a = std::get_if<Array>(&value_)) return a->size();
     if (auto* o = std::get_if<Object>(&value_)) return o->size();
     return 0;
+}
+
+void Json::erase(const std::string& key) {
+    if (auto* o = std::get_if<Object>(&value_)) o->remove_if([&](auto& e) { return e.first == key; });
+}
+
+double Json::number(double otherwise) const {
+    if (auto* i = std::get_if<int64_t>(&value_)) return double(*i);
+    if (auto* d = std::get_if<double>(&value_)) return *d;
+    return otherwise;
+}
+
+std::string Json::text() const {
+    auto* s = std::get_if<std::string>(&value_);
+    return s ? *s : std::string();
 }
 
 void Json::write(std::string& out) const {
@@ -133,14 +149,25 @@ size_t GltfDocument::addIndices(const std::vector<uint32_t>& data, size_t vertex
     return root["accessors"].push(std::move(a));
 }
 
-size_t GltfDocument::addImage(const std::vector<uint8_t>& png, const std::string& name) {
+size_t GltfDocument::addImage(Image image, const std::string& name) {
     for (auto& i : images_)
-        if (i.png == png) return i.index;
+        if (i.file.empty() && i.pixels.width == image.width && i.pixels.channels == image.channels && i.pixels.data == image.data) return i.index;
     Json i = Json::object();
     if (!name.empty()) i["name"] = name;
-    i["mimeType"] = isJpeg(png) ? "image/jpeg" : "image/png";
+    i["mimeType"] = "image/png";
     size_t index = root["images"].push(std::move(i));
-    images_.push_back({index, png});
+    images_.push_back({index, std::move(image), {}});
+    return index;
+}
+
+size_t GltfDocument::addImage(const std::vector<uint8_t>& file, const std::string& name) {
+    for (auto& i : images_)
+        if (i.file == file) return i.index;
+    Json i = Json::object();
+    if (!name.empty()) i["name"] = name;
+    i["mimeType"] = isJpeg(file) ? "image/jpeg" : "image/png";
+    size_t index = root["images"].push(std::move(i));
+    images_.push_back({index, {}, file});
     return index;
 }
 
@@ -151,7 +178,7 @@ void GltfDocument::useExtension(const std::string& name) {
     if (all.find('"' + name + '"') == std::string::npos) used.push(name);
 }
 
-void GltfDocument::save(const std::string& path) {
+void GltfDocument::save(const std::string& path, const std::string& textures) {
     namespace fs = std::filesystem;
     fs::path file(path);
     bool binary = file.extension() != ".gltf";
@@ -175,11 +202,36 @@ void GltfDocument::save(const std::string& path) {
         return out;
     };
     for (auto& i : images_) {
-        if (binary) {
-            root["images"][i.index]["bufferView"] = addView(i.png.data(), i.png.size(), 0);
+        if (i.file.empty()) i.file = encodePng(i.pixels);
+        std::string ending = isJpeg(i.file) ? ".jpg" : ".png";
+        if (!textures.empty()) {
+            uint64_t hash = 0xcbf29ce484222325;
+            for (uint8_t b : i.file) hash = (hash ^ b) * 0x100000001b3;
+            char name[24];
+            std::snprintf(name, sizeof name, "%016llx", static_cast<unsigned long long>(hash));
+            fs::path place = fs::path(textures) / (name + ending);
+            std::error_code ec;
+            if (fs::file_size(place, ec) != i.file.size() || ec) {
+                fs::create_directories(textures);
+                // Under another name first: several converters may write at once.
+                fs::path fresh = place;
+                fresh += "." + std::to_string(std::random_device{}()) + ".tmp";
+                write(fresh, i.file.data(), i.file.size());
+                fs::rename(fresh, place);
+            }
+            std::string uri;
+            fs::path from = fs::absolute(file).parent_path();
+            for (auto& part : fs::absolute(place).lexically_normal().lexically_relative(from.lexically_normal())) {
+                auto s = part.u8string();
+                uri += (uri.empty() ? "" : "/") + escaped({s.begin(), s.end()});
+            }
+            root["images"][i.index].erase("mimeType");
+            root["images"][i.index]["uri"] = uri;
+        } else if (binary) {
+            root["images"][i.index]["bufferView"] = addView(i.file.data(), i.file.size(), 0);
         } else {
-            std::string name = stem + "_" + std::to_string(i.index) + (isJpeg(i.png) ? ".jpg" : ".png");
-            write(file.parent_path() / name, i.png.data(), i.png.size());
+            std::string name = stem + "_" + std::to_string(i.index) + ending;
+            write(file.parent_path() / name, i.file.data(), i.file.size());
             root["images"][i.index]["uri"] = escaped(name);
         }
     }

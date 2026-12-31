@@ -71,6 +71,13 @@ files have no lights and cameras of their own that would be converted.
   `--texture NAME=FILE`. A file of the same name in another format takes the place of a missing one,
   with a warning. Many scenes use pictures of MAX's own library (its `Maps` directory); mind their
   licence before you publish files that contain them.
+* **Smaller files.** `--compact` writes JPEG pictures (PNG with a palette where that is smaller, or where
+  something is transparent), 16-bit positions, 8-bit normals, and equal data once. Files then need
+  a reader that knows `KHR_mesh_quantization`, as Blender, three.js and Babylon.js do; nodes
+  that move get a node below them that holds the mesh. `--share-textures` puts the pictures into a
+  directory `textures`, named by their content, so that scenes share them; keep it beside the
+  files. The archive of 691 files takes 302 MB, 138 MB with the first option, 108 MB with both.
+  Without these options everything is stored exactly and each file stands alone.
 * **Reflections in MAX scenes.** glTF has no counterpart for a picture that a surface reflects. It is
   painted on as seen from the scene's camera, and right from there only.
 * **Fonts.** Ray Dream's scenes name their fonts but do not contain them. The system's fonts are searched;

@@ -6,12 +6,14 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <random>
 #include <utility>
 
 #include "Converter.hpp"
 #include "FreeForm.hpp"
 #include "Image.hpp"
 #include "Model.hpp"
+#include "Picture.hpp"
 
 using namespace rd4;
 
@@ -437,13 +439,75 @@ void files() {
     fs::remove_all(dir);
 }
 
+void compact() {
+    // Smooth colours come through a JPEG almost as they were; odd sizes fill up their last blocks.
+    for (int channels : {1, 3})
+        for (bool half : {false, true}) {
+            Image in(37, 21, channels);
+            for (int y = 0; y < in.height; ++y)
+                for (int x = 0; x < in.width; ++x)
+                    for (int c = 0; c < channels; ++c) in.at(x, y)[c] = uint8_t(c == 0 ? 40 + 5 * x : c == 1 ? 200 - 6 * y : 90 + 2 * x + y);
+            Image out = readPicture(encodeJpeg(in, 92, half));
+            CHECK(out.width == 37 && out.height == 21);
+            int worst = 0;
+            for (int y = 0; y < in.height; ++y)
+                for (int x = 0; x < in.width; ++x)
+                    for (int c = 0; c < channels; ++c) worst = std::max(worst, std::abs(in.at(x, y)[c] - out.at(x, y)[c]));
+            CHECK(worst <= (half ? 16 : 10));
+        }
+    // Noise needs all of the codes, one colour nearly none.
+    Image noise(64, 64, 3), flat(64, 64, 3, 77);
+    uint32_t seed = 1;
+    for (auto& b : noise.data) b = uint8_t((seed = seed * 1664525 + 1013904223) >> 24);
+    CHECK(readPicture(encodeJpeg(noise, 100, false)).width == 64 && readPicture(encodeJpeg(noise, 5, true)).width == 64);
+    CHECK(std::abs(readPicture(encodeJpeg(flat, 90, true)).at(63, 63)[1] - 77) <= 2);
+
+    CHECK(encodePalettePng(noise).empty());
+    auto palette = encodePalettePng(flat);
+    CHECK(palette.size() > 40 && palette[24] == 1 && palette[25] == 3 && palette.size() < encodePng(flat).size());
+
+    auto files = [](const std::filesystem::path& p) {
+        std::ifstream in(p, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / ("rd4-compact-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir / "a b");
+    std::string text = scene(primitive("sp", "Q"), instance("Q", "Q", "po 3,0,0\n", shader(kMap)) + instance("Q", "R", "po 0,5,0\n", shader(kMap)), kPicture);
+    run(text).document.save((dir / "plain.glb").string());
+    for (const char* name : {"one.glb", "a b/two.glb"}) {
+        auto r = run(text);
+        r.document.compact();
+        CHECK(r.says("\"extensionsRequired\":[\"KHR_mesh_quantization\"]"));
+        CHECK(r.says("\"componentType\":5122") && r.says("\"componentType\":5120") && r.says("\"normalized\":true") && r.says("\"byteStride\":8"));
+        r.document.save((dir / name).string(), (dir / "textures").string());
+    }
+    CHECK(fs::file_size(dir / "one.glb") * 4 < fs::file_size(dir / "plain.glb") * 3);
+    CHECK(files(dir / "one.glb").find("\"uri\":\"textures/") != std::string::npos);
+    CHECK(files(dir / "a b/two.glb").find("\"uri\":\"../textures/") != std::string::npos);
+    size_t shared = 0;
+    for (auto& e : fs::directory_iterator(dir / "textures")) shared += e.path().extension() == ".png" || e.path().extension() == ".jpg";
+    CHECK(shared == size_t(std::distance(fs::directory_iterator(dir / "textures"), {})) && shared == 1);
+
+    // A node that stands still takes the measure itself; one that moves gets a node below for it.
+    std::string turn = "po 0,0,0\nATra {\nORIE {\ntime 0\nROTA 1,0,0,0,0\nvoid 0\ntime 1800\nROTA 0,0,0,1,0\nvoid 0\n}\n}\n";
+    for (bool moves : {false, true}) {
+        auto r = run(scene(primitive("cube", "Q"), instance("Q", "Q", moves ? turn : "po 3,0,0\n"), "", 1800));
+        size_t nodes = r.document.root["nodes"].size();
+        r.document.compact();
+        CHECK(r.document.root["nodes"].size() == nodes + (moves ? 1 : 0));
+        CHECK(r.says("\"min\":[-32767,-32767,-32767]") && r.says("\"max\":[32767,32767,32767]"));
+    }
+    fs::remove_all(dir);
+}
+
 }  // namespace
 
 int main() {
     const std::pair<const char*, void (*)()> tests[] = {
         {"chunks", chunks}, {"primitives", primitives}, {"materials", materials}, {"ambient glow", ambientGlow}, {"pictures", pictures}, {"movement", movement},
         {"hidden", hidden}, {"bare instance", bareInstance}, {"cameras and lights", camerasAndLights}, {"free forms", freeForms}, {"first version", firstVersion},
-        {"models", models}, {"files", files}};
+        {"models", models}, {"compact", compact}, {"files", files}};
     for (auto& [name, test] : tests) {
         try {
             test();

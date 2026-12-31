@@ -520,8 +520,9 @@ private:
         return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
     }
 
-    size_t texture(const std::vector<uint8_t>& file, const std::string& name, const Tiling& t) {
-        size_t image = doc_.addImage(file, name);
+    template <class Picture>                  // an Image, or a file as it is
+    size_t texture(const Picture& picture, const std::string& name, const Tiling& t) {
+        size_t image = doc_.addImage(picture, name);
         auto wrap = [](bool on, bool mirror) { return mirror ? 33648 : on ? 10497 : 33071; };
         auto key = std::tuple(image, wrap(t.wrapU, t.mirrorU), wrap(t.wrapV, t.mirrorV));
         auto [it, fresh] = textures_.emplace(key, 0);
@@ -732,7 +733,7 @@ private:
                     }
                     for (int c = 0; c < 3; ++c) out.at(x, y)[c] = uint8_t(std::lround(std::clamp(sum[c] / all * strength + besides[c] * 255, 0.0, 255.0)));
                 }
-            return texture(encodePng(out), name, t);
+            return texture(out, name, t);
         } catch (const std::exception& e) {
             warn("the picture \"" + fs::path(path).filename().string() + "\" was left out: " + e.what());
             return std::nullopt;
@@ -887,7 +888,7 @@ private:
                     V3 n = normalized(V3{(height(x - 1, y) - height(x + 1, y)) * steep, (height(x, y + 1) - height(x, y - 1)) * steep, 1});
                     for (int i = 0; i < 3; ++i) out.at(x, y)[i] = uint8_t(std::lround((n[i] * 0.5 + 0.5) * 255));
                 }
-            return texture(encodePng(out), fs::path(path).stem().string() + " bumps", t);
+            return texture(out, fs::path(path).stem().string() + " bumps", t);
         } catch (const std::exception&) {
             return std::nullopt;
         }
@@ -899,7 +900,7 @@ private:
             t = tiling(map);
             for (size_t i = 0; i < drawn->data.size(); ++i)
                 drawn->data[i] = uint8_t(std::lround(drawn->data[i] * amount + std::clamp(colour[int(i % 3)], 0.0, 1.0) * 255 * (1 - amount)));
-            return texture(encodePng(*drawn), "pattern", t);
+            return texture(*drawn, "pattern", t);
         }
         if (map.id.a != kBitmap) {
             warn("the map type \"" + map.className + "\" is not supported");
@@ -942,7 +943,7 @@ private:
                         out.at(x, y)[c] = uint8_t(std::lround(std::clamp(over, 0.0, 255.0)));
                     }
                 }
-            return texture(encodePng(out), name, t);
+            return texture(out, name, t);
         } catch (const std::exception& e) {
             warn("the picture \"" + names[0] + "\" was left out: " + e.what());
             return std::nullopt;
@@ -969,7 +970,7 @@ private:
         std::optional<size_t> picture;
         Tiling t;
         auto& diffuse = m.maps[Material::Diffuse];
-        if (painting) picture = texture(encodePng(*painting), m.name, t = Tiling{{}, {1, 1}, 0, false, false});
+        if (painting) picture = texture(*painting, m.name, t = Tiling{{}, {1, 1}, 0, false, false});
         else if (diffuse.texture && mapped) picture = painted(*diffuse.texture, m.diffuse, diffuse.amount, t);
         else if (diffuse.texture) warn("the picture on \"" + m.name + "\" has no coordinates");
         double lit = 1 - std::clamp(m.glow, 0.0, 1.0);

@@ -5,3 +5,4 @@ __pycache__/
 *.gltf
 *.ttf
 /max-maps/
+/out-*/

@@ -4,7 +4,7 @@ Ray Dream's renders. Needs numpy and Pillow, and a C++ compiler on the first run
 
     preview.py SCENE.glb OUT.png [--time SECONDS] [--camera NAME] [--size WxH] [--samples 3]
 """
-import argparse, ctypes, hashlib, io, json, math, os, struct, subprocess, tempfile
+import argparse, ctypes, hashlib, io, json, math, os, struct, subprocess, tempfile, urllib.parse
 import numpy as np
 from PIL import Image
 
@@ -69,6 +69,7 @@ def quat(q):
 class Gltf:
     def __init__(self, path):
         d = open(path, 'rb').read()
+        self.directory = os.path.dirname(path)
         n = struct.unpack('<I', d[12:16])[0]
         self.json = json.loads(d[20:20 + n])
         self.bin = d[28 + n:]
@@ -81,15 +82,24 @@ class Gltf:
         if i not in self.cache:
             a = self.json['accessors'][i]
             v = self.json['bufferViews'][a['bufferView']]
-            kind = {5126: '<f4', 5125: '<u4', 5123: '<u2'}[a['componentType']]
+            kind = {5126: '<f4', 5125: '<u4', 5123: '<u2', 5122: '<i2', 5120: 'i1'}[a['componentType']]
             n = {'SCALAR': 1, 'VEC2': 2, 'VEC3': 3, 'VEC4': 4}[a['type']]
-            self.cache[i] = np.frombuffer(self.bin, kind, a['count'] * n, v['byteOffset']).reshape(a['count'], n)
+            step = v.get('byteStride', n * np.dtype(kind).itemsize) // np.dtype(kind).itemsize
+            self.cache[i] = np.frombuffer(self.bin, kind, a['count'] * step, v['byteOffset']).reshape(a['count'], step)[:, :n]
+            if a.get('normalized'):
+                self.cache[i] = np.ascontiguousarray(np.maximum(self.cache[i] / np.iinfo(kind).max, -1), np.float32)
         return self.cache[i]
 
     def picture(self, i):
         if i not in self.pictures:
-            v = self.json['bufferViews'][self.json['images'][i]['bufferView']]
-            im = Image.open(io.BytesIO(self.bin[v['byteOffset']:v['byteOffset'] + v['byteLength']]))
+            own = self.json['images'][i]
+            if 'uri' in own:
+                im = Image.open(os.path.join(self.directory, urllib.parse.unquote(own['uri'])))
+            else:
+                v = self.json['bufferViews'][own['bufferView']]
+                im = Image.open(io.BytesIO(self.bin[v['byteOffset']:v['byteOffset'] + v['byteLength']]))
+            if im.mode == 'P':
+                im = im.convert('RGBA' if 'transparency' in im.info else 'RGB')
             self.pictures[i] = np.ascontiguousarray(np.asarray(im))
         return self.pictures[i]
 

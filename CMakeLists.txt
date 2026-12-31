@@ -14,12 +14,14 @@ option(RD4_BUILD_TESTS "Build the tests" ON)
 add_library(rd4gltf STATIC
   src/Bake.cpp
   src/Chunk.cpp
+  src/Compact.cpp
   src/Converter.cpp
   src/Deformer.cpp
   src/Fog.cpp
   src/FreeForm.cpp
   src/GltfWriter.cpp
   src/Image.cpp
+  src/Jpeg.cpp
   src/MaxBoolean.cpp
   src/MaxConverter.cpp
   src/MaxFile.cpp

@@ -1,4 +1,4 @@
-// Bitmaps: the ones stored in scenes, and PNG output.
+// Bitmaps: the ones stored in scenes, and PNG and JPEG output.
 #pragma once
 
 #include <cstdint>
@@ -26,5 +26,9 @@ struct Image {
 Image decodeBitmap(const Chunk& chunk);
 
 std::vector<uint8_t> encodePng(const Image& image);
+std::vector<uint8_t> encodePalettePng(const Image& image);     // empty when there are more than 256 colours
+
+// Lossy, of 1 or 3 channels; quality 1 to 100. With "halfColour" the colours have half the resolution.
+std::vector<uint8_t> encodeJpeg(const Image& image, int quality, bool halfColour);
 
 }  // namespace rd4

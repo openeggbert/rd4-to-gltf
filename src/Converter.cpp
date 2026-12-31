@@ -748,7 +748,7 @@ private:
     // ---- materials ------------------------------------------------------------------------------
 
     size_t texture(const Image& image, const std::string& name, bool repeat, bool mirror) {
-        return texture(doc_.addImage(encodePng(image), name), repeat, mirror);
+        return texture(doc_.addImage(image, name), repeat, mirror);
     }
     size_t texture(size_t image, bool repeat, bool mirror) {
         int wrap = !repeat ? 33071 : mirror ? 33648 : 10497;

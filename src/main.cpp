@@ -39,6 +39,10 @@ directories; directories are searched and their layout is kept.
   --scale S              scale the whole scene
   --ambient-glow         write the ambient light into the materials, as a glow, for viewers
                          that have no surroundings; the lights are adjusted to it
+  --compact              smaller files, a little less exact: JPEG pictures, 16-bit positions and
+                         8-bit normals (KHR_mesh_quantization), equal data only once
+  --share-textures       pictures as files that all scenes share, in "textures" in the output's
+                         directory, instead of a copy in each scene
   --texture-size N       the longer side of baked textures (1024)
   --segments N           the segments around spheres, cylinders and cones (64)
   --path-steps N         rings a path segment of a free form (16)
@@ -97,7 +101,7 @@ int main(int argc, char** argv) {
     rd4::ConvertOptions options;
     std::vector<fs::path> inputs;
     std::string outDir, format = "glb";
-    bool quiet = false;
+    bool quiet = false, compact = false, share = false;
     try {
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
@@ -126,6 +130,8 @@ int main(int argc, char** argv) {
             else if (a == "--z-up") options.zUp = true;
             else if (a == "--scale") options.scale = number(1e-9, 1e9);
             else if (a == "--ambient-glow") options.ambientGlow = true;
+            else if (a == "--compact") compact = true;
+            else if (a == "--share-textures") share = true;
             else if (a == "--texture-size") options.textureSize = int(number(16, 8192));
             else if (a == "--segments") options.detail.roundSegments = int(number(4, 1024)) / 2 * 2;
             else if (a == "--path-steps") options.detail.pathSteps = int(number(1, 256));
@@ -193,7 +199,9 @@ int main(int argc, char** argv) {
             rd4::GltfDocument document;
             auto r = convertFile(in, options, document);
             if (out.has_parent_path()) fs::create_directories(out.parent_path());
-            document.save(out.string());
+            if (compact) document.compact();
+            fs::path textures = (outDir.empty() ? fs::absolute(out).parent_path() : fs::path(outDir)) / "textures";
+            document.save(out.string(), share ? textures.string() : "");
             if (quiet) continue;
             std::printf("%s: %zu nodes, %zu meshes, %zu triangles, %zu materials, %zu textures", utf8(out).c_str(), r.nodes,
                         r.meshes, r.triangles, r.materials, r.textures);
