@@ -212,7 +212,9 @@ ShaderNode ShaderReader::node(const Chunk& c) {
         const Chunk* a = c.chunk("ACom");
         Track t = readTrack(a ? a->chunk(tag) : nullptr);
         if (!t) return std::nullopt;
-        return t.sample(scene_.begin);
+        if (t.varies())
+            for (auto& k : t.keys) keys_.push_back(k.time);
+        return t.sample(time_);
     };
     if (c.tag == "sclr") {
         n.kind = K::Colour;
@@ -278,8 +280,10 @@ bool ShaderReader::channels(const Chunk& domain, ShaderNode (&out)[kChannels]) {
     return i > 0;
 }
 
-Surface ShaderReader::read(const Chunk* instance, const Chunk* master) {
+Surface ShaderReader::read(const Chunk* instance, const Chunk* master, double time) {
     Surface s;
+    time_ = time;
+    keys_.clear();
     auto addDomains = [&](const Chunk* sh) {
         const Chunk* elms = sh ? sh->chunk("elms") : nullptr;
         if (!elms) return false;
@@ -326,6 +330,7 @@ Surface ShaderReader::read(const Chunk* instance, const Chunk* master) {
                 if (auto& n = below.primary()->channels[c]; n.kind != ShaderNode::Kind::None) s.beneath[c] = n;
         }
     }
+    s.keys = keys_;
     return s;
 }
 

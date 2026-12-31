@@ -103,7 +103,14 @@ private:
         return out;
     }
 
+    std::vector<double> keyedTimes(const Track& track) const {
+        std::vector<double> keys;
+        for (auto& k : track.keys) keys.push_back(k.time);
+        return sampleTimes(keys, kTicksPerSecond / std::max(opt_.samplesPerSecond, 0.1));
+    }
+
     // Writes one animated property, with the keys that linear interpolation reproduces left out.
+    // The path is one of a node, or a pointer to any property of the document ("/materials/0/...").
     template <class T, class Error, class Mix>
     void channel(size_t node, const char* path, const std::vector<double>& times, const std::vector<T>& values,
                  double tolerance, Error error, Mix mix, const std::function<void(std::vector<float>&, const T&)>& put,
@@ -141,9 +148,63 @@ private:
         if (step) s["interpolation"] = "STEP";
         Json c = Json::object();
         c["sampler"] = animation_["samplers"].push(std::move(s));
-        c["target"]["node"] = node;
-        c["target"]["path"] = path;
+        if (path[0] == '/') {
+            c["target"]["path"] = "pointer";
+            c["target"]["extensions"]["KHR_animation_pointer"]["pointer"] = path;
+            doc_.useExtension("KHR_animation_pointer");
+        } else {
+            c["target"]["node"] = node;
+            c["target"]["path"] = path;
+        }
         animation_["channels"].push(std::move(c));
+    }
+
+    using Numbers = std::vector<double>;
+
+    static double difference(const Numbers& a, const Numbers& b) {
+        double e = 0;
+        for (size_t i = 0; i < a.size(); ++i) e = std::max(e, std::abs(a[i] - b[i]));
+        return e;
+    }
+    static Numbers between(const Numbers& a, const Numbers& b, double f) {
+        Numbers r(a.size());
+        for (size_t i = 0; i < a.size(); ++i) r[i] = a[i] * (1 - f) + b[i] * f;
+        return r;
+    }
+
+    // Animates a property that belongs to no node.
+    void pointerAnimation(const std::string& pointer, const std::vector<double>& times, const std::function<Numbers(double)>& value,
+                          double tolerance) {
+        if (to_ <= from_) return;
+        std::vector<Numbers> values;
+        for (double t : times) values.push_back(value(t));
+        channel<Numbers>(0, pointer.c_str(), times, values, tolerance, difference, between,
+                         [](std::vector<float>& out, const Numbers& v) { out.insert(out.end(), v.begin(), v.end()); },
+                         int(values[0].size()));
+    }
+
+    // What glTF has no property for goes next to the original value, as "keys".
+    void extraKeys(Json& extras, const std::vector<double>& times, std::initializer_list<const char*> names,
+                   const std::function<std::vector<Numbers>(double)>& value) {
+        if (to_ <= from_) return;
+        std::vector<std::vector<Numbers>> values;
+        for (double t : times) values.push_back(value(t));
+        size_t column = 0;
+        for (const char* name : names) {
+            double change = 0;
+            for (auto& v : values) change = std::max(change, difference(v[column], values[0][column]));
+            if (change > 1e-6) {
+                Json list = Json::array(), at = Json::array();
+                for (size_t i = 0; i < times.size(); ++i) {
+                    auto& v = values[i][column];
+                    at.push((times[i] - from_) / kTicksPerSecond);
+                    list.push(v.size() == 3 ? Json(V3{v[0], v[1], v[2]}) : Json(v[0]));
+                }
+                extras["keys"]["times"] = std::move(at);
+                extras["keys"][name] = std::move(list);
+            }
+            ++column;
+        }
     }
 
     void poseAnimation(size_t node, const std::vector<double>& times, const std::function<Pose(double)>& pose) {
@@ -300,46 +361,77 @@ private:
         double aspect = scene_.width > 0 && scene_.height > 0 ? double(scene_.width) / scene_.height : 1;
         // The picture lies within the camera's frame, touching it on two sides.
         double frame = std::min(height, width / aspect);
+        const Chunk* iso = proj->chunk("iso");
+        const Chunk* cone = proj->chunk("coni");
+        if (!iso && !cone) return std::nullopt;
+        const Chunk* ac = (iso ? iso : cone)->chunk("ACom");
+        Track zooms = readTrack(ac ? ac->chunk("zoom") : nullptr);
+        double fixed = (iso ? iso : cone)->number("zoom", iso ? 1 : 50);
+        auto zoom = [&](double t) { return std::max(zooms ? zooms.scalar(t) : fixed, 1e-6); };
+        constexpr double kPerZoom = 24.38 / 68.03136;
+        bool shifted = shift && shift->size() >= 2 && ((*shift)[0] != 0 || (*shift)[1] != 0);
+        auto view = [&](double t) {
+            Pose p;
+            if (!shifted) return p;
+            V3 move = V3{(*shift)[0], (*shift)[1], 0} * (1 / zoom(t));
+            if (iso) {
+                p.translation = move;
+            } else {
+                // glTF has no shifted frames: turn the camera towards the middle of the picture.
+                V3 back = normalized(V3{0, 0, 1} - move * kPerZoom), right = normalized(cross(V3{0, 1, 0}, back));
+                p.rotation = toQuat(M3::columns(right, cross(back, right), back));
+            }
+            return p;
+        };
+        auto angle = [&](double t) { return 2 * std::atan(frame / 2 * kPerZoom / zoom(t)); };
         Json c = Json::object();
         c["name"] = o.name;
-        Json node = Json::object();
-        node["name"] = o.name + " view";
-        if (const Chunk* iso = proj->chunk("iso")) {
-            double zoom = std::max(iso->number("zoom", 1), 1e-6), half = frame / zoom / 2;
+        if (iso) {
+            double half = frame / zoom(rest_) / 2;
             c["type"] = "orthographic";
             Json& p = c["orthographic"];
             p["xmag"] = half * aspect, p["ymag"] = half, p["znear"] = 0.0, p["zfar"] = 1000.0;
-            if (shift && shift->size() >= 2 && ((*shift)[0] != 0 || (*shift)[1] != 0))
-                node["translation"] = V3{(*shift)[0] / zoom, (*shift)[1] / zoom, 0};
-        } else if (const Chunk* cone = proj->chunk("coni")) {
-            double zoom = std::max(cone->number("zoom", 50), 1e-6);
+        } else {
             c["type"] = "perspective";
             Json& p = c["perspective"];
-            constexpr double kPerZoom = 24.38 / 68.03136;
-            p["aspectRatio"] = aspect, p["yfov"] = 2 * std::atan(frame / 2 * kPerZoom / zoom);
-            p["znear"] = 0.1, p["zfar"] = 10000.0;
-            // glTF has no shifted frames: turn the camera towards the middle of the picture.
-            if (shift && shift->size() >= 2 && ((*shift)[0] != 0 || (*shift)[1] != 0)) {
-                V3 back = normalized(V3{-(*shift)[0] * kPerZoom / zoom, -(*shift)[1] * kPerZoom / zoom, 1});
-                V3 right = normalized(cross(V3{0, 1, 0}, back));
-                node["rotation"] = toQuat(M3::columns(right, cross(back, right), back));
-            }
-        } else {
-            return std::nullopt;
+            p["aspectRatio"] = aspect, p["yfov"] = angle(rest_), p["znear"] = 0.1, p["zfar"] = 10000.0;
         }
         if (o.name == scene_.activeCamera) c["extras"]["active"] = true;
-        node["camera"] = doc_.root["cameras"].push(std::move(c));
-        return doc_.root["nodes"].push(std::move(node));
+        size_t camera = doc_.root["cameras"].push(std::move(c));
+        Json node = Json::object();
+        node["name"] = o.name + " view";
+        place(node, view(rest_));
+        node["camera"] = camera;
+        size_t index = doc_.root["nodes"].push(std::move(node));
+        if (zooms.varies()) {
+            auto times = keyedTimes(zooms);
+            std::string pointer = "/cameras/" + std::to_string(camera);
+            if (iso) {
+                pointerAnimation(pointer + "/orthographic/xmag", times, [&](double t) { return Numbers{frame / zoom(t) / 2 * aspect}; }, 1e-4);
+                pointerAnimation(pointer + "/orthographic/ymag", times, [&](double t) { return Numbers{frame / zoom(t) / 2}; }, 1e-4);
+            } else {
+                pointerAnimation(pointer + "/perspective/yfov", times, [&](double t) { return Numbers{angle(t)}; }, 1e-4);
+            }
+            if (shifted) poseAnimation(index, times, view);
+        }
+        return index;
     }
 
     void light(const Object& o, Json& node) {
         const Chunk* l = o.chunk->chunk("lite");
         const Chunk* k = l ? l->firstChunk() : nullptr;
         if (!k) return;
-        auto colour = k->numbers("colo");
-        V3 c = colour && colour->size() >= 3 ? V3{(*colour)[0], (*colour)[1], (*colour)[2]} : V3{1, 1, 1};
-        c = linear(c * k->number("brit", 1));
-        double strongest = std::max({c.x, c.y, c.z});
+        const Chunk* ac = k->chunk("ACom");
+        Track colours = readTrack(ac ? ac->chunk("colo") : nullptr), strengths = readTrack(ac ? ac->chunk("brit") : nullptr);
+        auto light = [&](double t) {
+            auto v = k->numbers("colo");
+            if (colours) v = colours.sample(t);
+            V3 c = v && v->size() >= 3 ? V3{(*v)[0], (*v)[1], (*v)[2]} : V3{1, 1, 1};
+            return linear(c * (strengths ? strengths.scalar(t) : k->number("brit", 1)));
+        };
+        auto brightest = [](V3 c) { return std::max({c.x, c.y, c.z}); };
+        V3 c = light(rest_);
+        double strongest = brightest(c), perStrength = kPi;
         Json j = Json::object();
         j["name"] = o.name;
         j["color"] = strongest > 0 ? c * (1 / strongest) : V3{1, 1, 1};
@@ -347,22 +439,34 @@ private:
         double distance = std::max(length(world(o).translation - centre()), 1e-3);
         Json& original = j["extras"]["rayDream"];
         original["shadow"] = k->integer("shdw", 1) ? std::clamp(k->number("shad", 1), 0.0, 1.0) : 0.0;
-        if (k->tag != "dist") original["distance"] = distance;
+        if (k->tag != "dist") original["distance"] = distance, perStrength *= distance * distance;
         if (k->tag == "dist") {
-            j["type"] = "directional", j["intensity"] = strongest * kPi;
+            j["type"] = "directional";
         } else if (k->tag == "spot") {
-            j["type"] = "spot", j["intensity"] = strongest * kPi * distance * distance;
+            j["type"] = "spot";
             double outer = std::clamp(k->number("angl", 45) * kPi / 180, 0.01, kPi / 2 - 0.001);
             j["spot"]["innerConeAngle"] = outer * (1 - std::clamp(k->number("fall", 0), 0.001, 1.0));
             j["spot"]["outerConeAngle"] = outer;
         } else if (k->tag == "bulb") {
-            j["type"] = "point", j["intensity"] = strongest * kPi * distance * distance;
+            j["type"] = "point";
         } else {
             warn("light \"" + k->tag + "\" left out");
             return;
         }
+        j["intensity"] = strongest * perStrength;
         doc_.useExtension("KHR_lights_punctual");
         size_t index = doc_.root["extensions"]["KHR_lights_punctual"]["lights"].push(std::move(j));
+        if (colours.varies() || strengths.varies()) {
+            std::vector<double> times = keyedTimes(colours), more = keyedTimes(strengths);
+            if (more.size() > times.size()) times = more;
+            std::string pointer = "/extensions/KHR_lights_punctual/lights/" + std::to_string(index);
+            pointerAnimation(pointer + "/color", times, [&](double t) {
+                V3 v = light(t);
+                double b = brightest(v);
+                return b > 0 ? Numbers{v.x / b, v.y / b, v.z / b} : Numbers{1, 1, 1};
+            }, 2e-3);
+            pointerAnimation(pointer + "/intensity", times, [&](double t) { return Numbers{brightest(light(t)) * perStrength}; }, 1e-3 * perStrength);
+        }
         if (auto towards = k->numbers("dire"); k->tag == "dist" && towards && towards->size() >= 3) {
             // A distant light shines from "dire", whichever way the object itself points.
             V3 z = normalized({(*towards)[0], (*towards)[1], (*towards)[2]}, {0, 0, 1});
@@ -409,7 +513,7 @@ private:
         return *centre_;
     }
 
-    void effects(Json& s) const {
+    void effects(Json& s) {
         const Chunk* reff = scene_.root.chunk("reff");
         if (!reff) return;
         auto colour = [&](std::initializer_list<std::string_view> path, const char* strength) -> std::optional<V3> {
@@ -419,7 +523,21 @@ private:
             return V3{(*v)[0], (*v)[1], (*v)[2]} * (strength ? c->number(strength, 1) : 1);
         };
         Json e = Json::object();
-        if (auto c = colour({"ambi", "cobr"}, "brig")) e["ambient"] = *c;
+        if (auto c = colour({"ambi", "cobr"}, "brig")) {
+            const Chunk* own = reff->path({"ambi", "cobr"});
+            const Chunk* ac = own->chunk("ACom");
+            Track colours = readTrack(ac ? ac->chunk("colo") : nullptr), strengths = readTrack(ac ? ac->chunk("brig") : nullptr);
+            auto ambient = [&](double t) {
+                Numbers v = colours ? colours.sample(t) : *own->numbers("colo");
+                if (v.size() < 3) v.assign(3, 0);
+                double b = strengths ? strengths.scalar(t) : own->number("brig", 1);
+                return Numbers{v[0] * b, v[1] * b, v[2] * b};
+            };
+            Numbers now = ambient(rest_);
+            e["ambient"] = V3{now[0], now[1], now[2]};
+            if (colours.varies() || strengths.varies())
+                extraKeys(e, sampleTimes({}, kTicksPerSecond / 10), {"ambient"}, [&](double t) { return std::vector<Numbers>{ambient(t)}; });
+        }
         if (auto c = colour({"drop", "colo"}, nullptr)) e["backdrop"] = *c;
         // What reflecting surfaces show where they do not meet another object.
         e["environment"] = colour({"back", "colo"}, nullptr).value_or(V3{1, 1, 1});
@@ -551,10 +669,9 @@ private:
 
     void morphAnimation(size_t node, const std::vector<double>& keys) {
         auto times = sampleTimes(keys, to_ - from_);
-        using W = std::vector<double>;
-        std::vector<W> weights;
+        std::vector<Numbers> weights;
         for (double t : times) {
-            W w(keys.size() - 1);
+            Numbers w(keys.size() - 1);
             size_t i = 0;
             while (i + 2 < keys.size() && t >= keys[i + 1]) ++i;
             double f = std::clamp((t - keys[i]) / (keys[i + 1] - keys[i]), 0.0, 1.0);
@@ -562,18 +679,8 @@ private:
             w[i] += f;
             weights.push_back(w);
         }
-        channel<W>(node, "weights", times, weights, 1e-4,
-                   [](const W& a, const W& b) {
-                       double e = 0;
-                       for (size_t i = 0; i < a.size(); ++i) e = std::max(e, std::abs(a[i] - b[i]));
-                       return e;
-                   },
-                   [](const W& a, const W& b, double f) {
-                       W r(a.size());
-                       for (size_t i = 0; i < a.size(); ++i) r[i] = a[i] * (1 - f) + b[i] * f;
-                       return r;
-                   },
-                   [](std::vector<float>& out, const W& w) { out.insert(out.end(), w.begin(), w.end()); }, 1);
+        channel<Numbers>(node, "weights", times, weights, 1e-4, difference, between,
+                         [](std::vector<float>& out, const Numbers& w) { out.insert(out.end(), w.begin(), w.end()); }, 1);
     }
 
     using Targets = std::vector<std::pair<std::vector<V3>, std::vector<V3>>>;
@@ -581,7 +688,7 @@ private:
     size_t emit(const Object& o, const Mesh& mesh, const Chunk& master, const Targets& targets) {
         auto surfaceKey = std::pair(o.chunk->chunk("sh"), &master);
         auto [found, fresh] = surfaces_.emplace(surfaceKey, Surface{});
-        if (fresh) found->second = shaders_.read(surfaceKey.first, master.chunk("sh"));
+        if (fresh) found->second = shaders_.read(surfaceKey.first, master.chunk("sh"), rest_);
         const Surface& surface = found->second;
         V3 stretch = o.xyzScaleAt(rest_) * o.affiScaleAt(rest_);
 
@@ -589,7 +696,7 @@ private:
         std::vector<char> used(mesh.parts.size());
         for (auto p : mesh.triangleParts) used[p] = 1;
         for (int p = 0; p < int(mesh.parts.size()); ++p)
-            if (used[p]) groups[skin(mesh, p, surface, stretch)].push_back(p);
+            if (used[p]) groups[skin(mesh, p, surface, stretch, surfaceKey.first, master.chunk("sh"))].push_back(p);
 
         std::string key = std::to_string(reinterpret_cast<uintptr_t>(&mesh));
         if (!targets.empty()) key.clear();
@@ -704,7 +811,42 @@ private:
         return t->second;
     }
 
-    Skin skin(const Mesh& mesh, int part, const Surface& surface, V3 stretch) {
+    // The values of a surface's constant channels in glTF's terms.
+    struct Finish {
+        V3 colour, factor, glow;
+        double alpha = 1, roughness = 1, highlight = 0, shininess = 0, reflection = 0;
+        double facing = 0;               // the reflectance at normal incidence
+
+        double ior() const {
+            double root = std::sqrt(std::clamp(facing, 0.001, 0.98));
+            return (1 + root) / (1 - root);
+        }
+    };
+
+    static Finish finish(const Surface& surface, bool primaryOnly) {
+        auto value = [&](Channel c) { return flatValue(surface, c, primaryOnly); };
+        Finish f;
+        f.colour = value(kColour), f.factor = linear(f.colour);
+        V3 glow = linear(value(kGlow));
+        f.glow = {std::min(glow.x, 1.0), std::min(glow.y, 1.0), std::min(glow.z, 1.0)};
+        f.alpha = 1 - std::clamp(value(kTransparency).x, 0.0, 1.0);
+        f.highlight = value(kHighlight).x, f.shininess = value(kShininess).x;
+        f.reflection = std::clamp(value(kReflection).x, 0.0, 1.0);
+        f.roughness = roughnessOf(f.highlight, f.shininess);
+        // Ray Dream mixes the surroundings into a reflecting surface and adds the highlight. Both
+        // are the reflectance at normal incidence here, which mixes the same way.
+        f.facing = f.reflection;
+        if (f.highlight > 0) {
+            double n = std::max(256 * f.shininess, 2.0);
+            f.facing = std::max(f.facing, std::clamp(2.2 * f.highlight * 8 / (n + 2), 0.005, 0.18));
+        } else if (f.reflection > 0.01) {
+            f.roughness = 0.05;
+        }
+        return f;
+    }
+
+    Skin skin(const Mesh& mesh, int part, const Surface& surface, V3 stretch, const Chunk* instanceShader,
+              const Chunk* masterShader) {
         bool primaryOnly = !mesh.parts[part].domains;
         bool any = false, elsewhere = false, position = false;
         for (int c = 0; c < kChannels; ++c) {
@@ -740,22 +882,25 @@ private:
             return s;
         }
 
-        V3 values[kChannels];
-        for (int c = 0; c < kChannels; ++c) values[c] = flatValue(surface, Channel(c), primaryOnly);
+        Finish now = finish(surface, primaryOnly);
+        std::vector<double> times;
+        std::vector<Finish> later;
+        if (!surface.keys.empty() && to_ > from_) {
+            times = sampleTimes(surface.keys, kTicksPerSecond / std::max(opt_.samplesPerSecond, 0.1));
+            for (double t : times) later.push_back(finish(shaders_.read(instanceShader, masterShader, t), primaryOnly));
+        }
+        bool blend = now.alpha < 0.999, glossy = now.facing >= 0.001;
+        for (auto& f : later) blend = blend || f.alpha < 0.999, glossy = glossy || f.facing >= 0.001;
         Json m = Json::object();
         Json& pbr = m["pbrMetallicRoughness"];
         std::string name;
-        V3 colour = values[kColour];
-        double alpha = 1 - std::clamp(values[kTransparency].x, 0.0, 1.0);
-        double highlight = values[kHighlight].x, shininess = values[kShininess].x;
-        double roughness = roughnessOf(highlight, shininess);
+        V3 factor = now.factor;
+        double alpha = now.alpha, roughness = now.roughness;
         auto reference = [](size_t t) {
             Json j = Json::object();
             j["index"] = t;
             return j;
         };
-        bool blend = alpha < 0.999;
-        V3 factor = linear(colour);
         if (map) {
             const Image& picture = *map->picture;
             V3 below = map->whiteIsTransparent ? surface.beneath[kColour].colour : V3{};
@@ -806,7 +951,7 @@ private:
         if (name.empty() || (any && !map)) {
             char hex[16];
             auto part8 = [](double v) { return int(std::lround(std::clamp(v, 0.0, 1.0) * 255)); };
-            std::snprintf(hex, sizeof hex, "#%02x%02x%02x", part8(colour.x), part8(colour.y), part8(colour.z));
+            std::snprintf(hex, sizeof hex, "#%02x%02x%02x", part8(now.colour.x), part8(now.colour.y), part8(now.colour.z));
             name = name.empty() ? hex : name + " " + hex;
         }
         m["name"] = name;
@@ -814,31 +959,48 @@ private:
         pbr["metallicFactor"] = 0.0;
         pbr["roughnessFactor"] = roughness;
         if (!m.find("emissiveTexture"))
-            if (V3 glow = linear(values[kGlow]); length(glow) > 1e-6)
-                m["emissiveFactor"] = V3{std::min(glow.x, 1.0), std::min(glow.y, 1.0), std::min(glow.z, 1.0)};
+            if (length(now.glow) > 1e-6) m["emissiveFactor"] = now.glow;
         if (blend) m["alphaMode"] = "BLEND";
         if (blend || !mesh.closed) m["doubleSided"] = true;
-        // Ray Dream mixes the surroundings into a reflecting surface and adds the highlight. Both
-        // are the reflectance at normal incidence here, which mixes the same way.
-        double reflection = std::clamp(values[kReflection].x, 0.0, 1.0), f0 = reflection;
-        if (highlight > 0) {
-            double n = std::max(256 * shininess, 2.0);
-            f0 = std::max(f0, std::clamp(2.2 * highlight * 8 / (n + 2), 0.005, 0.18));
-        } else if (reflection > 0.01) {
-            pbr["roughnessFactor"] = 0.05;
-        }
-        if (f0 < 0.001) {
+        if (glossy) {
+            m["extensions"]["KHR_materials_ior"]["ior"] = now.ior();
+            doc_.useExtension("KHR_materials_ior");
+        } else {
             m["extensions"]["KHR_materials_specular"]["specularFactor"] = 0.0;
             doc_.useExtension("KHR_materials_specular");
-        } else {
-            double root = std::sqrt(std::min(f0, 0.98));
-            m["extensions"]["KHR_materials_ior"]["ior"] = (1 + root) / (1 - root);
-            doc_.useExtension("KHR_materials_ior");
         }
         Json& original = m["extras"]["rayDream"];
-        original["highlight"] = highlight;
-        original["shininess"] = shininess;
-        original["reflection"] = reflection;
+        original["highlight"] = now.highlight;
+        original["shininess"] = now.shininess;
+        original["reflection"] = now.reflection;
+        bool colourMoves = !pbr.find("baseColorTexture"), roughnessMoves = !pbr.find("metallicRoughnessTexture");
+        bool glowMoves = !m.find("emissiveTexture");
+        if (!later.empty()) {
+            auto at = [&](double t) -> const Finish& {
+                return later[std::lower_bound(times.begin(), times.end(), t) - times.begin()];
+            };
+            extraKeys(original, times, {"highlight", "shininess", "reflection"}, [&](double t) {
+                return std::vector<Numbers>{Numbers{at(t).highlight}, Numbers{at(t).shininess}, Numbers{at(t).reflection}};
+            });
+            s.material = doc_.root["materials"].push(std::move(m));
+            std::string pointer = "/materials/" + std::to_string(s.material);
+            if (colourMoves)
+                pointerAnimation(pointer + "/pbrMetallicRoughness/baseColorFactor", times, [&](double t) {
+                    const Finish& f = at(t);
+                    return Numbers{f.factor.x, f.factor.y, f.factor.z, f.alpha};
+                }, 2e-3);
+            if (roughnessMoves)
+                pointerAnimation(pointer + "/pbrMetallicRoughness/roughnessFactor", times, [&](double t) { return Numbers{at(t).roughness}; }, 2e-3);
+            if (glowMoves)
+                pointerAnimation(pointer + "/emissiveFactor", times, [&](double t) {
+                    V3 g = at(t).glow;
+                    return Numbers{g.x, g.y, g.z};
+                }, 2e-3);
+            if (glossy)
+                pointerAnimation(pointer + "/extensions/KHR_materials_ior/ior", times, [&](double t) { return Numbers{at(t).ior()}; }, 2e-3);
+            materials_.emplace(key, s.material);
+            return s;
+        }
         std::string text;
         m.write(text);
         auto [same, fresh] = written_.emplace(text, 0);

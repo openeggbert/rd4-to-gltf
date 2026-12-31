@@ -114,6 +114,13 @@ class Gltf:
                         p = p * e + q * f
                     else:
                         p = p * (1 - f) + q * f
+                if path == 'pointer':
+                    where = c['target']['extensions']['KHR_animation_pointer']['pointer'].split('/')[1:]
+                    o = self.json
+                    for name in where[:-1]:
+                        o = o[int(name) if isinstance(o, list) else name]
+                    o[where[-1]] = p.tolist() if len(p) > 1 else float(p[0])
+                    continue
                 local[c['target']['node']][path] = p
         world = {}
 
@@ -127,14 +134,25 @@ class Gltf:
         return [matrix(i) for i in range(len(self.nodes))], [l['weights'] for l in local]
 
 
-def material(g, m, keep):
+def at(extras, time):
+    """The original values at a time, for those with keys."""
+    keys = dict(extras.get('keys', {}))
+    if not keys:
+        return extras
+    times = keys.pop('times')
+    f = float(np.interp(time, times, range(len(times))))
+    i = min(int(f), len(times) - 2)
+    return {**extras, **{k: (np.array(v[i]) * (1 - f + i) + np.array(v[i + 1]) * (f - i)).tolist() for k, v in keys.items()}}
+
+
+def material(g, m, keep, time):
     out = Material()
     pbr = m.get('pbrMetallicRoughness', {})
     colour = pbr.get('baseColorFactor', [1, 1, 1, 1])
     out.colour[:] = list(srgb(colour[:3])) + [colour[3]]
     out.glow[:] = list(srgb(m.get('emissiveFactor', [0, 0, 0])))
     out.roughness = pbr.get('roughnessFactor', 1)
-    own = m.get('extras', {}).get('rayDream', {})
+    own = at(m.get('extras', {}).get('rayDream', {}), time)
     out.highlight = 2.2 * own.get('highlight', 0)
     out.reflection = own.get('reflection', 0)
     out.blend = m.get('alphaMode') == 'BLEND'
@@ -217,7 +235,7 @@ def render(g, size, time=0.0, camera=None, samples=3, lit=True, shadows=True, of
     w, h = size[0] * samples, size[1] * samples
     ortho = cam['type'] == 'orthographic'
     half = cam['orthographic']['ymag'] if ortho else math.tan(cam['perspective']['yfov'] / 2)
-    extras = g.json['scenes'][0].get('extras', {}).get('rayDream', {})
+    extras = at(g.json['scenes'][0].get('extras', {}).get('rayDream', {}), time)
     lighting = Lighting()
     lighting.orthographic = ortho
     lighting.ambient[:] = extras.get('ambient', [0, 0, 0])
@@ -273,7 +291,7 @@ def render(g, size, time=0.0, camera=None, samples=3, lit=True, shadows=True, of
                 index = index.reshape(-1, 3)[:, ::-1]
             calls.append((eye, normals, np.ascontiguousarray(index), p))
             if p['material'] not in materials:
-                materials[p['material']] = material(g, g.json['materials'][p['material']], keep)
+                materials[p['material']] = material(g, g.json['materials'][p['material']], keep, time)
     if shadows and calls:
         points = np.concatenate([c[0] for c in calls])
         for k in range(lighting.count):

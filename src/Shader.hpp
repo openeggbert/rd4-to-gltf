@@ -71,6 +71,7 @@ struct Surface {
     std::vector<Domain> domains;              // the topmost first; the primary one last
     ShaderNode beneath[kChannels];            // seen through a transparent primary domain
     std::string fingerprint;                  // equal for equal surfaces
+    std::vector<double> keys;                 // when it changes, for an animated one
 
     V3 evaluate(Channel channel, const SurfacePoint& p, V2 extent, bool periodicU, bool periodicV,
                 bool primaryOnly) const;
@@ -80,8 +81,8 @@ struct Surface {
 class ShaderReader {
 public:
     explicit ShaderReader(const Scene& scene) : scene_(scene) {}
-    // An instance's own shader over its master's (either may be null).
-    Surface read(const Chunk* instance, const Chunk* master);
+    // An instance's own shader over its master's (either may be null) at a time.
+    Surface read(const Chunk* instance, const Chunk* master, double time);
     std::vector<std::string> warnings;
 
 private:
@@ -89,6 +90,8 @@ private:
     bool channels(const Chunk& domain, ShaderNode (&out)[kChannels]);
     std::shared_ptr<const Image> picture(const Chunk* reference);
     const Scene& scene_;
+    double time_ = 0;
+    std::vector<double> keys_;
     std::map<const Chunk*, std::shared_ptr<const Image>> pictures_;
 };
 
