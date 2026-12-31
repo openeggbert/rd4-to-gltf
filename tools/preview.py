@@ -106,9 +106,14 @@ class Gltf:
                     q = v[i + 1]
                     if path == 'rotation':
                         q = -q if p @ q < 0 else q
-                    p = p * (1 - f) + q * f
-                    if path == 'rotation':
-                        p = p / np.linalg.norm(p)
+                        angle = np.arccos(min(p @ q, 1))
+                        if angle > 1e-6:
+                            f, e = np.sin(f * angle) / np.sin(angle), np.sin((1 - f) * angle) / np.sin(angle)
+                        else:
+                            e = 1 - f
+                        p = p * e + q * f
+                    else:
+                        p = p * (1 - f) + q * f
                 local[c['target']['node']][path] = p
         world = {}
 

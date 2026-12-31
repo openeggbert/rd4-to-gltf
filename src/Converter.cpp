@@ -107,7 +107,7 @@ private:
     template <class T, class Error, class Mix>
     void channel(size_t node, const char* path, const std::vector<double>& times, const std::vector<T>& values,
                  double tolerance, Error error, Mix mix, const std::function<void(std::vector<float>&, const T&)>& put,
-                 int components, bool step = false) {
+                 int components, bool step = false, double farthest = 1e300) {
         bool moves = false;
         for (auto& v : values) moves = moves || error(v, values[0]) > tolerance;
         if (!moves) return;
@@ -119,6 +119,7 @@ private:
             for (size_t a = 0; a + 1 < values.size();) {
                 size_t b = a + 1;
                 auto fits = [&](size_t end) {
+                    if (error(values[a], values[end]) > farthest) return false;
                     for (size_t m = a + 1; m < end; ++m) {
                         double f = (times[m] - times[a]) / (times[end] - times[a]);
                         if (error(mix(values[a], values[end], f), values[m]) > tolerance) return false;
@@ -161,7 +162,8 @@ private:
             o.insert(o.end(), {float(q.x), float(q.y), float(q.z), float(q.w)});
         };
         channel<V3>(node, "translation", times, t, 2e-4, distance, [](V3 a, V3 b, double f) { return lerp(a, b, f); }, putV, 3);
-        channel<Quat>(node, "rotation", times, r, 3e-4, turn, slerp, putQ, 4);
+        // Half a turn between two keys could go either way, and some viewers interpolate the numbers.
+        channel<Quat>(node, "rotation", times, r, 3e-4, turn, slerp, putQ, 4, false, kPi / 3);
         channel<V3>(node, "scale", times, s, 1e-5, distance, [](V3 a, V3 b, double f) { return lerp(a, b, f); }, putV, 3);
     }
 
