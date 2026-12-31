@@ -73,6 +73,7 @@ ShaderNode::Sample ShaderNode::evaluate(const SurfacePoint& p) const {
             int nearY = std::clamp(int(std::lround(y)), 0, picture->height - 1);
             auto white = [&](const uint8_t* t) { return t[0] == 255 && t[1] == 255 && t[2] == 255; };
             if (whiteIsTransparent && white(picture->at(nearX, nearY))) return {{}, 0};
+            if (p.nearest) x = nearX, y = nearY;
             int x0 = int(std::floor(x)), y0 = int(std::floor(y));
             double fx = x - x0, fy = y - y0, weights = 0;
             V3 sum;

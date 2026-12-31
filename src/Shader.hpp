@@ -21,13 +21,18 @@ struct Placement {
     // From the surface's picture coordinates (x along V, y up along U) to the picture's: x to the
     // right and y upwards, in repeats (0..count).
     V2 apply(V2 image) const;
-    bool identity() const { return !tile && !flipH && flipV && turns == 0; }
+    // The same place on the picture, whatever is done to its colours.
+    bool same(const Placement& o) const {
+        return tile == o.tile && flipH == o.flipH && flipV == o.flipV && turns == o.turns &&
+               (!tile || (mirrorTiles == o.mirrorTiles && countH == o.countH && countV == o.countV));
+    }
 };
 
 struct SurfacePoint {
     V2 image;        // MeshVertex::image, or the same within a domain's box
     V2 surface;      // MeshVertex::surface
     V3 position;     // on the deformed master, in its own units
+    bool nearest = false;   // no filtering of the pictures
 };
 
 struct ShaderNode {

@@ -574,17 +574,22 @@ private:
         return it->second;
     }
 
+    static std::string placementKey(const Placement& p) {
+        std::string s;
+        for (int v : {int(p.tile), int(p.flipH), int(p.flipV), p.turns, p.countH, p.countV}) s += ',' + std::to_string(v);
+        return s;
+    }
+
     struct Skin {                 // how a part of a mesh is covered
         size_t material = 0;
-        enum { Plain, Picture, Placed } coordinates = Plain;
-        Placement placement;
-        bool operator<(const Skin& o) const {
-            auto key = [](const Skin& s) {
-                auto& p = s.placement;
-                return std::tuple(s.material, int(s.coordinates), p.tile, p.flipH, p.flipV, p.turns, p.countH, p.countV);
-            };
-            return key(*this) < key(o);
+        // The texture coordinates: the mesh's own, or placed on a repeating picture.
+        std::vector<std::optional<Placement>> coordinates;
+        std::string key() const {
+            std::string k = std::to_string(material);
+            for (auto& c : coordinates) k += '|' + (c ? placementKey(*c) : "");
+            return k;
         }
+        bool operator<(const Skin& o) const { return key() < o.key(); }
     };
 
     std::optional<size_t> meshIndex(const Object& o, const Chunk& master, const Chunk* defo, std::vector<double>& morphTimes) {
@@ -708,17 +713,18 @@ private:
             Json primitive = Json::object();
             primitive["attributes"]["POSITION"] = g.position;
             primitive["attributes"]["NORMAL"] = g.normal;
-            if (skin.coordinates != Skin::Plain) {
+            for (size_t set = 0; set < skin.coordinates.size(); ++set) {
+                auto& placement = skin.coordinates[set];
                 std::vector<float> uv;
                 for (uint32_t v : g.vertices) {
                     V2 q = mesh.vertices[v].image;
-                    if (skin.coordinates == Skin::Placed) q = skin.placement.apply(q);
+                    if (placement) q = placement->apply(q);
                     uv.push_back(float(q.x)), uv.push_back(float(1 - q.y));
                 }
-                std::string id = group + "|uv" + (skin.coordinates == Skin::Placed ? placementKey(skin.placement) : "");
+                std::string id = group + "|uv" + (placement ? placementKey(*placement) : "");
                 auto [it, isNew] = coordinates_.emplace(id, 0);
                 if (isNew || key.empty()) it->second = doc_.addFloats(uv, 2, true, false);
-                primitive["attributes"]["TEXCOORD_0"] = it->second;
+                primitive["attributes"]["TEXCOORD_" + std::to_string(set)] = it->second;
             }
             primitive["indices"] = g.indices;
             primitive["material"] = skin.material;
@@ -747,12 +753,6 @@ private:
         std::vector<uint32_t> vertices;    // of the mesh
         Json targets;
     };
-
-    static std::string placementKey(const Placement& p) {
-        std::string s;
-        for (int v : {int(p.tile), int(p.flipH), int(p.flipV), p.turns, p.countH, p.countV}) s += ',' + std::to_string(v);
-        return s;
-    }
 
     Geometry geometry(const Mesh& mesh, const std::vector<int>& parts, const std::string& key, const Targets& targets) {
         if (!key.empty())
@@ -848,35 +848,49 @@ private:
     Skin skin(const Mesh& mesh, int part, const Surface& surface, V3 stretch, const Chunk* instanceShader,
               const Chunk* masterShader) {
         bool primaryOnly = !mesh.parts[part].domains;
-        bool any = false, elsewhere = false, position = false;
-        for (int c = 0; c < kChannels; ++c) {
-            bool v = varies(surface, Channel(c), primaryOnly);
-            any = any || v;
-            if (v && c != kColour) elsewhere = true;
-            if (v)
-                for (auto& d : surface.domains)
-                    if (!primaryOnly || d.shape == Domain::Shape::Primary) position = position || d.channels[c].usesPosition();
-        }
-        // A plain texture map of the primary domain can use its picture as it is.
-        const Domain* primary = surface.primary();
-        const ShaderNode* map = nullptr;
-        if (any && !elsewhere && primary && primary->channels[kColour].kind == ShaderNode::Kind::Map &&
-            surface.beneath[kColour].constant() && primary->opacity >= 1) {
-            map = &primary->channels[kColour];
-            for (auto& d : surface.domains)
-                if (&d != primary && !primaryOnly) map = nullptr;
-        }
-
-        std::string key = surface.fingerprint + (mesh.closed ? "" : "|open");
-        if (map) key += "|map";
-        else if (any) {
-            key += '|' + std::to_string(reinterpret_cast<uintptr_t>(&mesh)) + '/' + std::to_string(part);
-            if (position)
-                for (int i = 0; i < 3; ++i) key += ',' + std::to_string(std::lround(stretch[i] * 1e4));
-        }
+        // The colours' textures and the bump's: each a single picture where that will do, or else
+        // painted for this part of the mesh.
+        struct Cover {
+            Layer layer;
+            bool any = false, position = false;
+            std::optional<Placement> picture = {};
+            size_t set = 0;            // of texture coordinates
+        } skinCover{Layer::Skin}, bumpCover{Layer::Bump};
         Skin s;
-        if (map) s.coordinates = Skin::Placed, s.placement = map->placement;
-        else if (any) s.coordinates = Skin::Picture;
+        std::string key = surface.fingerprint + (mesh.closed ? "" : "|open");
+        V2 strength;
+        for (Cover* cover : {&skinCover, &bumpCover}) {
+            auto look = [&](Channel c) {
+                if (!varies(surface, c, primaryOnly)) return;
+                cover->any = true;
+                for (auto& d : surface.domains)
+                    if (!primaryOnly || d.shape == Domain::Shape::Primary)
+                        cover->position = cover->position || d.channels[c].usesPosition();
+                cover->position = cover->position || surface.beneath[c].usesPosition();
+            };
+            if (cover == &bumpCover) look(kBump);
+            else
+                for (Channel c : kSkinChannels) look(c);
+            if (!cover->any) continue;
+            cover->picture = commonPlacement(surface, cover->layer, primaryOnly);
+            key += cover->picture ? "|picture" : "|part " + std::to_string(reinterpret_cast<uintptr_t>(&mesh)) + '/' + std::to_string(part);
+            if (cover->position)
+                for (int i = 0; i < 3; ++i) key += ',' + std::to_string(std::lround(stretch[i] * 1e4));
+            else if (cover == &bumpCover) {
+                // In steps of 3 %, so that like objects share their pictures.
+                strength = bumpStrength(mesh, part, stretch);
+                for (double* v : {&strength.x, &strength.y}) {
+                    long step = std::lround(std::log(std::max(*v, 1e-6)) / 0.03);
+                    *v = std::exp(step * 0.03), key += ',' + std::to_string(step);
+                }
+            }
+            cover->set = s.coordinates.size();
+            if (cover == &bumpCover && skinCover.any &&
+                (cover->picture ? skinCover.picture && skinCover.picture->same(*cover->picture) : !skinCover.picture))
+                cover->set = 0;
+            else
+                s.coordinates.push_back(cover->picture);
+        }
         if (auto it = materials_.find(key); it != materials_.end()) {
             s.material = it->second;
             return s;
@@ -896,59 +910,44 @@ private:
         std::string name;
         V3 factor = now.factor;
         double alpha = now.alpha, roughness = now.roughness;
-        auto reference = [](size_t t) {
-            Json j = Json::object();
-            j["index"] = t;
-            return j;
-        };
-        if (map) {
-            const Image& picture = *map->picture;
-            V3 below = map->whiteIsTransparent ? surface.beneath[kColour].colour : V3{};
-            auto id = std::tuple(&picture, map->whiteIsTransparent, map->placement.invert, std::lround(below.x * 255),
-                                 std::lround(below.y * 255), std::lround(below.z * 255));
-            auto [it, fresh] = pictures_.emplace(id, 0);
-            if (fresh) {
-                Image img = picture;
-                for (size_t i = 0; i < img.data.size(); i += 3) {
-                    uint8_t* p = &img.data[i];
-                    bool white = p[0] == 255 && p[1] == 255 && p[2] == 255;
-                    for (int k = 0; k < 3; ++k) {
-                        if (map->whiteIsTransparent && white) p[k] = uint8_t(std::lround(std::clamp(below[k], 0.0, 1.0) * 255));
-                        else if (map->placement.invert) p[k] = uint8_t(255 - p[k]);
-                    }
-                }
-                it->second = doc_.addImage(encodePng(img), "picture " + std::to_string(pictures_.size()));
-            }
-            pbr["baseColorTexture"] = reference(texture(it->second, map->placement.tile, map->placement.mirrorTiles));
-            factor = {1, 1, 1};
-            name = "picture";
-        } else if (any) {
+        auto paint = [&](const Cover& cover) {
             BakeOptions b;
             b.size = opt_.textureSize;
             b.scale = stretch;
+            if (cover.picture) return bakePicture(surface, cover.layer, *cover.picture, strength, b);
             bool detailed = false;
             for (auto& d : surface.domains)
                 for (auto& n : d.channels) detailed = detailed || n.usesMap() || n.usesPosition() || d.shape != Domain::Shape::Primary;
             if (!detailed) b.size = std::min(b.size, 256);
-            Baked baked = bake(mesh, part, surface, b);
+            return bake(mesh, part, surface, cover.layer, b);
+        };
+        auto reference = [&](const Image& image, const char* what, const Cover& cover) {
+            Json j = Json::object();
+            j["index"] = texture(image, what, cover.picture && cover.picture->tile, cover.picture && cover.picture->mirrorTiles);
+            if (cover.set) j["texCoord"] = cover.set;
+            return j;
+        };
+        if (skinCover.any) {
+            Baked baked = paint(skinCover);
             if (baked.colour) {
                 blend = blend || baked.colour->channels == 4;
                 if (baked.colour->channels == 4) alpha = 1;
-                pbr["baseColorTexture"] = reference(texture(*baked.colour, "colour", false, false));
+                pbr["baseColorTexture"] = reference(*baked.colour, "colour", skinCover);
                 factor = {1, 1, 1};
             }
             if (baked.roughness) {
-                pbr["metallicRoughnessTexture"] = reference(texture(*baked.roughness, "roughness", false, false));
+                pbr["metallicRoughnessTexture"] = reference(*baked.roughness, "roughness", skinCover);
                 roughness = 1;
             }
-            if (baked.normal) m["normalTexture"] = reference(texture(*baked.normal, "bump", false, false));
             if (baked.glow) {
-                m["emissiveTexture"] = reference(texture(*baked.glow, "glow", false, false));
+                m["emissiveTexture"] = reference(*baked.glow, "glow", skinCover);
                 m["emissiveFactor"] = V3{1, 1, 1};
             }
             name = "surface";
         }
-        if (name.empty() || (any && !map)) {
+        if (bumpCover.any)
+            if (Baked baked = paint(bumpCover); baked.normal) m["normalTexture"] = reference(*baked.normal, "bump", bumpCover);
+        if (!pbr.find("baseColorTexture")) {
             char hex[16];
             auto part8 = [](double v) { return int(std::lround(std::clamp(v, 0.0, 1.0) * 255)); };
             std::snprintf(hex, sizeof hex, "#%02x%02x%02x", part8(now.colour.x), part8(now.colour.y), part8(now.colour.z));
@@ -1026,7 +1025,6 @@ private:
     std::map<std::string, size_t> coordinates_, emitted_, materials_, written_;
     std::map<int, size_t> samplers_;
     std::map<std::pair<size_t, int>, size_t> textures_;
-    std::map<std::tuple<const Image*, bool, bool, long, long, long>, size_t> pictures_;
 };
 
 }  // namespace

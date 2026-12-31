@@ -97,8 +97,8 @@ Canvas* canvas(int w, int h) {
 }
 
 // screen: x, y, depth, w a vertex; eye and normals in the camera's space.
-void draw(Canvas* cv, const float* screen, const float* eye, const float* normals, const float* uv, const uint32_t* indices,
-          int count, const Material* m, const Lighting* li) {
+void draw(Canvas* cv, const float* screen, const float* eye, const float* normals, const float* uv, const float* bumpUv,
+          const uint32_t* indices, int count, const Material* m, const Lighting* li) {
     for (int t = 0; t < count; ++t) {
         const uint32_t* id = indices + 3 * size_t(t);
         const float *a = screen + 4 * size_t(id[0]), *b = screen + 4 * size_t(id[1]), *c = screen + 4 * size_t(id[2]);
@@ -114,9 +114,9 @@ void draw(Canvas* cv, const float* screen, const float* eye, const float* normal
         V tangent{}, bitangent{}, across = at(eye, 1) - at(eye, 0), along = at(eye, 2) - at(eye, 0);
         V flat = unit(V{across.y * along.z - across.z * along.y, across.z * along.x - across.x * along.z,
                         across.x * along.y - across.y * along.x});
-        if (m->normal.data && uv) {
+        if (m->normal.data && bumpUv) {
             V e1 = at(eye, 1) - at(eye, 0), e2 = at(eye, 2) - at(eye, 0);
-            const float *p = uv + 2 * size_t(id[0]), *q = uv + 2 * size_t(id[1]), *r = uv + 2 * size_t(id[2]);
+            const float *p = bumpUv + 2 * size_t(id[0]), *q = bumpUv + 2 * size_t(id[1]), *r = bumpUv + 2 * size_t(id[2]);
             float u1 = q[0] - p[0], v1 = -(q[1] - p[1]), u2 = r[0] - p[0], v2 = -(r[1] - p[1]), d = u1 * v2 - u2 * v1;
             if (d != 0) tangent = unit((e1 * v2 - e2 * v1) * (1 / d)), bitangent = unit((e2 * u1 - e1 * u2) * (1 / d));
         }
@@ -135,11 +135,13 @@ void draw(Canvas* cv, const float* screen, const float* eye, const float* normal
                 V n = unit(at(normals, 0) * f0 + at(normals, 1) * f1 + at(normals, 2) * f2);
                 V p = at(eye, 0) * f0 + at(eye, 1) * f1 + at(eye, 2) * f2;
                 if (back) n = n * -1;
-                float u = 0, v = 0;
-                if (uv) {
-                    u = uv[2 * size_t(id[0])] * f0 + uv[2 * size_t(id[1])] * f1 + uv[2 * size_t(id[2])] * f2;
-                    v = uv[2 * size_t(id[0]) + 1] * f0 + uv[2 * size_t(id[1]) + 1] * f1 + uv[2 * size_t(id[2]) + 1] * f2;
-                }
+                auto place = [&](const float* c, float& u, float& v) {
+                    if (!c) return;
+                    u = c[2 * size_t(id[0])] * f0 + c[2 * size_t(id[1])] * f1 + c[2 * size_t(id[2])] * f2;
+                    v = c[2 * size_t(id[0]) + 1] * f0 + c[2 * size_t(id[1]) + 1] * f1 + c[2 * size_t(id[2]) + 1] * f2;
+                };
+                float u = 0, v = 0, bu = 0, bv = 0;
+                place(uv, u, v), place(bumpUv, bu, bv);
                 float s[4], colour[3], alpha = m->colour[3], glow[3], rough = m->roughness;
                 for (int k = 0; k < 3; ++k) colour[k] = m->colour[k], glow[k] = m->glow[k];
                 if (m->base.data) {
@@ -153,7 +155,7 @@ void draw(Canvas* cv, const float* screen, const float* eye, const float* normal
                 }
                 if (m->rough.data) sample(m->rough, u, v, s), rough *= s[1];
                 if (m->normal.data) {
-                    sample(m->normal, u, v, s);
+                    sample(m->normal, bu, bv, s);
                     n = unit(tangent * (s[0] * 2 - 1) + bitangent * (s[1] * 2 - 1) + n * (s[2] * 2 - 1));
                 }
                 V view = li->orthographic ? V{0, 0, 1} : unit(p * -1);

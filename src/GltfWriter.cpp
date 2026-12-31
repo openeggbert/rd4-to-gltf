@@ -131,6 +131,8 @@ size_t GltfDocument::addIndices(const std::vector<uint32_t>& data, size_t vertex
 }
 
 size_t GltfDocument::addImage(const std::vector<uint8_t>& png, const std::string& name) {
+    for (auto& i : images_)
+        if (i.png == png) return i.index;
     Json i = Json::object();
     if (!name.empty()) i["name"] = name;
     i["mimeType"] = "image/png";

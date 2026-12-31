@@ -304,9 +304,12 @@ def render(g, size, time=0.0, camera=None, samples=3, lit=True, shadows=True, of
         screen[:, 1] = h / 2 + offset[1] * samples - eye[:, 1] / k / half * h / 2
         screen[:, 2] = depth if ortho else -1 / k
         screen[:, 3] = 1 if ortho else np.where(depth > 1e-3, depth, 0)
-        uv = np.ascontiguousarray(g.accessor(p['attributes']['TEXCOORD_0'])) if 'TEXCOORD_0' in p['attributes'] else None
+        def coordinates(texture):
+            name = 'TEXCOORD_%d' % (texture or {}).get('texCoord', 0)
+            return np.ascontiguousarray(g.accessor(p['attributes'][name])) if name in p['attributes'] else None
+        uv, bump = coordinates(None), coordinates(g.json['materials'][p['material']].get('normalTexture'))
         LIB.draw(canvas, pointer(screen), pointer(eye), pointer(np.ascontiguousarray(normals, np.float32)), pointer(uv) if uv is not None else None,
-                 pointer(index), index.size // 3, ctypes.byref(materials[p['material']]), ctypes.byref(lighting))
+                 pointer(bump) if bump is not None else None, pointer(index), index.size // 3, ctypes.byref(materials[p['material']]), ctypes.byref(lighting))
     out = np.empty((h, w, 4), np.float32)
     LIB.resolve(canvas, pointer(out))
     out = out.reshape(size[1], samples, size[0], samples, 4).mean((1, 3))
