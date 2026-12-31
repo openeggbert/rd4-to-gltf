@@ -129,7 +129,7 @@ void draw(Canvas* cv, const float* screen, const float* eye, const float* normal
                 if (l0 < 0 || l1 < 0 || l2 < 0) continue;
                 float depth = float(l0 * a[2] + l1 * b[2] + l2 * c[2]);
                 size_t i = size_t(y) * cv->width + x;
-                if (depth >= cv->depth[i]) continue;
+                if (depth >= cv->depth[i] || (li->orthographic && depth < 0)) continue;    // behind the camera
                 double w0 = l0 / a[3], w1 = l1 / b[3], w2 = l2 / c[3], sum = w0 + w1 + w2;
                 float f0 = float(w0 / sum), f1 = float(w1 / sum), f2 = float(w2 / sum);
                 V n = unit(at(normals, 0) * f0 + at(normals, 1) * f1 + at(normals, 2) * f2);
