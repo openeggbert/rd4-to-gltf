@@ -215,7 +215,7 @@ def render(g, size, time=0.0, camera=None, samples=3, lit=True, shadows=True):
     lighting = Lighting()
     lighting.orthographic = ortho
     lighting.ambient[:] = extras.get('ambient', [0, 0, 0])
-    lighting.environment[:] = extras.get('background', [0, 0, 0])
+    lighting.environment[:] = extras.get('environment', [1, 1, 1])
     lights = g.json.get('extensions', {}).get('KHR_lights_punctual', {}).get('lights', [])
     for i, n in enumerate(g.nodes):
         ref = n.get('extensions', {}).get('KHR_lights_punctual')

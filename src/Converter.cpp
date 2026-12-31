@@ -293,14 +293,16 @@ private:
         const Chunk* proj = o.chunk->chunk("proj");
         if (!proj) return std::nullopt;
         auto size = o.chunk->numbers("size"), shift = o.chunk->numbers("ofst");
-        double frame = size && size->size() >= 2 ? (*size)[1] : 68.03136;
+        double width = 102.04706, height = 68.03136;
+        if (size && size->size() >= 2 && (*size)[0] > 0 && (*size)[1] > 0) width = (*size)[0], height = (*size)[1];
         double aspect = scene_.width > 0 && scene_.height > 0 ? double(scene_.width) / scene_.height : 1;
+        // The picture lies within the camera's frame, touching it on two sides.
+        double frame = std::min(height, width / aspect);
         Json c = Json::object();
         c["name"] = o.name;
         Json node = Json::object();
         node["name"] = o.name + " view";
         if (const Chunk* iso = proj->chunk("iso")) {
-            // The picture's height is the frame's, "zoom" times enlarged.
             double zoom = std::max(iso->number("zoom", 1), 1e-6), half = frame / zoom / 2;
             c["type"] = "orthographic";
             Json& p = c["orthographic"];
@@ -311,7 +313,15 @@ private:
             double zoom = std::max(cone->number("zoom", 50), 1e-6);
             c["type"] = "perspective";
             Json& p = c["perspective"];
-            p["aspectRatio"] = aspect, p["yfov"] = 2 * std::atan(12.19 / zoom), p["znear"] = 0.1, p["zfar"] = 10000.0;
+            constexpr double kPerZoom = 24.38 / 68.03136;
+            p["aspectRatio"] = aspect, p["yfov"] = 2 * std::atan(frame / 2 * kPerZoom / zoom);
+            p["znear"] = 0.1, p["zfar"] = 10000.0;
+            // glTF has no shifted frames: turn the camera towards the middle of the picture.
+            if (shift && shift->size() >= 2 && ((*shift)[0] != 0 || (*shift)[1] != 0)) {
+                V3 back = normalized(V3{-(*shift)[0] * kPerZoom / zoom, -(*shift)[1] * kPerZoom / zoom, 1});
+                V3 right = normalized(cross(V3{0, 1, 0}, back));
+                node["rotation"] = toQuat(M3::columns(right, cross(back, right), back));
+            }
         } else {
             return std::nullopt;
         }
@@ -409,7 +419,8 @@ private:
         Json e = Json::object();
         if (auto c = colour({"ambi", "cobr"}, "brig")) e["ambient"] = *c;
         if (auto c = colour({"drop", "colo"}, nullptr)) e["backdrop"] = *c;
-        if (auto c = colour({"back", "colo"}, nullptr)) e["background"] = *c;
+        // What reflecting surfaces show where they do not meet another object.
+        e["environment"] = colour({"back", "colo"}, nullptr).value_or(V3{1, 1, 1});
         if (e.size()) s["extras"]["rayDream"] = std::move(e);
     }
 

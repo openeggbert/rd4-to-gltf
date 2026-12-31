@@ -95,6 +95,9 @@ Object readObject(const Chunk& c) {
                 if (k.value.size() < 3) o.xyzTrack = {};
         }
     if (const Chunk* a = c.path({"defo", "affi"})) {
+        // Where both are present "xyzS" is a copy of this scale.
+        o.xyzScale = {1, 1, 1};
+        o.xyzTrack = {};
         const Chunk* ac = a->chunk("ACom");
         for (int i = 0; i < 3; ++i) {
             std::string s = std::string("Sca") + "XYZ"[i];
