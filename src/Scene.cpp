@@ -128,7 +128,7 @@ Object readObject(const Chunk& c) {
     }
     if (const Chunk* so = c.chunk("so"))
         for (const Chunk* k : so->chunks())
-            if (k->chunk("tran") || k->has("nm")) o.children.push_back(readObject(*k));
+            if (k->chunk("tran") || k->has("nm") || k->has("ob")) o.children.push_back(readObject(*k));
     return o;
 }
 

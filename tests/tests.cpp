@@ -169,6 +169,14 @@ void hidden() {
     CHECK(run(text, options).says("\"unseen\""));
 }
 
+void bareInstance() {
+    // Amapi's scenes: an instance is nothing but a reference.
+    auto r = run(scene(primitive("cube", "Q"), "inpr {\nob \"Q\"\n}\n"));
+    CHECK(r.report.triangles == 12);
+    CHECK(r.report.warnings.empty());
+    CHECK(run(scene(primitive("cube", "Q"), "")).report.warnings.size() == 1);     // nothing to see
+}
+
 void camerasAndLights() {
     std::string camera = "ca {\nnm \"Cam\"\nAnTr 1\nCloa 1\ntran {\npo 30,0,0\nmat 0,0,1,1,0,0,0,1,0\n}\nproj {\niso {\nzoom 4\n}\n}\ncc 1\nsize 80,60\nofst 0,0\n}\n";
     std::string spot = "li {\nlite {\nspot {\ncolo 1,1,1\nangl 60\nfall 0.5\nbrit 1\nshad 1\ndfal 0\ndist 262144000\nshdw 1\n}\n}\nnm \"Spot\"\nAnTr 1\nCloa 1\n"
@@ -231,7 +239,7 @@ void files() {
 int main() {
     const std::pair<const char*, void (*)()> tests[] = {
         {"chunks", chunks}, {"primitives", primitives}, {"materials", materials}, {"pictures", pictures}, {"movement", movement},
-        {"hidden", hidden}, {"cameras and lights", camerasAndLights}, {"free forms", freeForms}, {"files", files}};
+        {"hidden", hidden}, {"bare instance", bareInstance}, {"cameras and lights", camerasAndLights}, {"free forms", freeForms}, {"files", files}};
     for (auto& [name, test] : tests) {
         try {
             test();

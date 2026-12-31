@@ -64,6 +64,7 @@ public:
         auto count = [&](const char* k) { return doc_.root.find(k) ? doc_.root.find(k)->size() : 0; };
         report_.nodes = count("nodes"), report_.meshes = count("meshes"), report_.materials = count("materials");
         report_.textures = count("images");
+        if (!report_.meshes) warn("the scene shows no geometry");
         return std::move(report_);
     }
 
