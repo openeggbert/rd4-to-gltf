@@ -4,11 +4,14 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
+#include <utility>
 
 #include "Converter.hpp"
 #include "FreeForm.hpp"
 #include "Image.hpp"
+#include "Model.hpp"
 
 using namespace rd4;
 
@@ -216,6 +219,165 @@ void freeForms() {
     CHECK(!p.says("nan"));
 }
 
+// Frames of Ray Dream's first version: "ma" and "hp", scales that are handed down, lights that keep
+// their names inside, the ambient light in the head.
+void firstVersion() {
+    auto frame = [](const std::string& at, const std::string& scales, const std::string& hot) {
+        return "ma 1,0,0," + at.substr(0, 1) + ",0,1,0," + at.substr(1, 1) + ",0,0,1," + at.substr(2, 1) + "," + scales + "\nhp " + hot + "\n";
+    };
+    std::string sphere = "sp {\nnm \"S\"\n" + shader(colour("1,1,1")) + "}\n";
+    std::string child = "in {\nnm \"Child\"\n" + frame("400", "0.5,2,1,1", "1,0,0") + "ob \"S\"\n}\n";
+    std::string parent = "in {\nnm \"Parent\"\n" + frame("123", "2,3,4,0.5", "1,1,0") + "so {\n" + child + "}\nob \"S\"\n}\n";
+    std::string light = "li {\nspot {\ncolo 1,1,1\nangl 45\nfall 0\nbrit 1\nshad 1\ndfal 0\ndist 1000\nshdw 1\nnm \"Lamp\"\n" + frame("009", "1,1,1,1", "0,0,0") + "}\n}\n";
+    std::string text = "3DC {\nasci 1\nvs \"1.0\"\nambR 0.5\nambG 0.25\nambB 1\nambb 0.5\n}\nsc {\nob {\n" + sphere + "}\ntr {\ngr {\nnm \"Universe\"\n" +
+                       frame("000", "1,1,1,1", "0,0,0") + "so {\n" + parent + light + "}\n}\n}\n}\n";
+    auto r = run(text);
+    auto find = [&](const std::string& name) -> const Object* {
+        std::function<const Object*(const Object&)> look = [&](const Object& o) -> const Object* {
+            if (o.name == name) return &o;
+            for (auto& c : o.children)
+                if (auto* f = look(c)) return f;
+            return nullptr;
+        };
+        return look(r.scene->universe);
+    };
+    const Object *p = find("Parent"), *c = find("Child"), *l = find("Lamp");
+    CHECK(p && c && l);
+    if (!p || !c || !l) return;
+    CHECK(close(p->position.x, 1) && close(p->position.z, 3) && close(p->hotPoint.x, 2) && close(p->hotPoint.y, 3) && close(p->scale, 0.5));
+    CHECK(close(p->affiScale.x, 2) && close(p->affiScale.z, 4));
+    // The child's place: 4 - 1 from the parent's hot point, halved by the parent's uniform scale.
+    CHECK(close(c->position.x - p->hotPoint.x, 1.5) && close(c->position.y - p->hotPoint.y, -0.5));
+    CHECK(close(c->affiScale.x, 1) && close(c->affiScale.y, 6) && close(c->affiScale.z, 4) && close(c->scale, 0.5) && close(c->hotPoint.x, 0.5));
+    CHECK(close(l->position.z, 9) && r.says("KHR_lights_punctual"));
+    CHECK(r.says("\"ambient\":[0.25,0.125,0.5]"));
+
+    // The old path is the same free form as the new one.
+    std::string outline = "st -1,-1\nss {\ns1 1,-1\ns1 1,1\ns1 -1,1\ns1 -1,-1\n}\n";
+    auto side = [](double y, double half) {
+        std::string s = number(y);
+        return "evt 0," + s + "," + number(half) + "\nevb 0," + s + "," + number(-half) + "\nevl " + number(half) + "," + s + ",0\nevr " + number(-half) + "," + s + ",0\n";
+    };
+    auto old = [&](double y, double envelope, const std::string& section, double half) {
+        return "v3 {\np3 0," + number(y) + ",0\n" + section + side(envelope, half) + "}\n";
+    };
+    std::string ends = "sct 1\nscb 1\nscl 1\nscr 1\n}\n";
+    std::string path = old(-1.5, -1.5, "cs {\npv {\nbb2D 0,0,0,0\npg {\np2 {\n" + outline + "}\n}\n}\nfl 1\n" + ends, 1) + old(-1.5, -0.5, "", 2) +
+                       old(1.5, 0.5, "", 2) + old(1.5, 1.5, "cs {\nfl 1\n" + ends, 1);
+    auto f = run(scene(master("ex", "F", "pi 0\nph {\n" + path + "}\n"), instance("F", "F")));
+    std::string rib = "\ntpc 2,1\ntv 1,0\ntnc 2,1\nbpc 2,1\nbv 1,0\nbnc 2,1\nlpc 2,1\nlv 1,0\nlnc 2,1\nrpc 2,1\nrv 1,0\nrnc 2,1\n";
+    auto sap = [&](double y, const std::string& section) {
+        std::string at = " 0," + number(y) + ",0\n";
+        return "sap {\ncpc" + at + "cv" + at + "cnc" + at + rib.substr(1) + "cs {\n" + section + "fl 1\n}\n}\n";
+    };
+    auto g = run(scene(master("ex", "F", "pi 0\nph {\n" + sap(-1.5, "pv {\nbb2D 0,0,0,0\npg {\np2 {\n" + outline + "}\n}\n}\n") + sap(1.5, "") + "}\n"), instance("F", "F")));
+    CHECK(f.report.triangles == g.report.triangles);
+    auto a = bounds(f, 0, "max"), b = bounds(g, 0, "max");
+    CHECK(close(a.at(0), b.at(0)) && close(a.at(1), b.at(1)) && close(a.at(2), b.at(2)) && a.at(0) > 1.5);
+}
+
+// Two pyramids' worth of a model: a box of six quads, written as Amapi and as 3D Studio do.
+void models() {
+    std::string bytes;
+    auto put = [&](uint32_t v, int size, bool big) {
+        for (int i = 0; i < size; ++i) bytes += char(v >> 8 * (big ? size - 1 - i : i));
+    };
+    auto real = [&](float f, bool big) {
+        uint32_t v;
+        std::memcpy(&v, &f, 4), put(v, 4, big);
+    };
+    const int faces[6][4] = {{0, 1, 3, 2}, {4, 6, 7, 5}, {0, 4, 5, 1}, {2, 3, 7, 6}, {0, 2, 6, 4}, {1, 5, 7, 3}};
+    auto block = [&](const std::string& tag, const std::string& inside) {
+        std::string before = std::exchange(bytes, "");
+        bytes = before + tag, put(uint32_t(inside.size()), 4, true), bytes += inside;
+    };
+    auto geometry = [&](bool curve) {
+        std::string before = std::exchange(bytes, "");
+        put(0, 3, true);
+        for (uint32_t n : {8u, curve ? 2u : 0u, curve ? 0u : 6u, curve ? 0u : 30u}) put(n, 4, true);
+        bytes += std::string(20, '\0');
+        for (int i = 0; i < 8; ++i) real(float(i & 1) * 8, true), real(float(i >> 1 & 1) * 16, true), real(float(i >> 2) * 24, true), put(0, 4, true);
+        if (curve) put(0, 4, true), put(1, 4, true), put(1, 4, true), put(3, 4, true);
+        else
+            for (auto& f : faces) {
+                put(4, 4, true);
+                for (int k : f) put(uint32_t(k), 4, true);
+            }
+        return std::exchange(bytes, before);
+    };
+    std::string box = geometry(false), curve = geometry(true);
+    auto shape = [&](const std::string& name, const std::string& inside) {
+        std::string before = std::exchange(bytes, "");
+        block("blokgeom", inside), block("blokname", name + std::string(20 - name.size(), '\0')), bytes += "eof ";
+        return std::exchange(bytes, before);
+    };
+    bytes = "AMAP", put(1, 4, true);
+    std::string one = shape("Box", box), two = shape("Line", curve);
+    block("BLOKSHAP", one), block("BLOKSHAP", two);
+    std::string group(4, '\0');
+    group[3] = 1, group += one;
+    std::string inner = std::exchange(bytes, "");
+    block("blokgrup", group), bytes += "eof ";
+    std::string nested = std::exchange(bytes, inner);
+    block("BLOKSHAP", nested), bytes += "EOF ";
+    std::vector<uint8_t> file(bytes.begin(), bytes.end());
+    CHECK(isA3d(file) && !is3ds(file));
+    Model m = readA3d(file);
+    CHECK(m.parts.size() == 3 && m.parts[0].name == "Box" && m.parts[1].faces.empty() && m.parts[2].faces.size() == 6);
+    CHECK(close(m.parts[0].points[7].x, 3) && close(m.parts[0].points[7].y, 2) && close(m.parts[0].points[7].z, 1));
+    Result r;
+    r.report = convertModel(m, {}, r.document);
+    CHECK(r.report.triangles == 24 && r.report.nodes == 2 && r.report.warnings.size() == 1);
+    // Sharp edges: each face has its own normals.
+    CHECK(list(r.root()["accessors"][0].find("count")).at(0) == 24 && !r.says("doubleSided"));
+    ConvertOptions all;
+    all.hidden = true;
+    Result h;
+    h.report = convertModel(m, all, h.document);
+    CHECK(h.report.nodes == 3 && h.says("\"mode\":1"));
+    for (size_t cut : {size_t(20), file.size() / 2, file.size() - 30}) {
+        bool thrown = false;
+        try {
+            readA3d({file.begin(), file.begin() + long(cut)});
+        } catch (const std::runtime_error&) {
+            thrown = true;
+        }
+        CHECK(thrown);
+    }
+
+    auto chunk = [&](uint32_t type, const std::string& inside) {
+        std::string before = std::exchange(bytes, "");
+        put(type, 2, false), put(uint32_t(inside.size()) + 6, 4, false), bytes += inside;
+        return std::exchange(bytes, before);
+    };
+    auto made = [&](auto&& write) {
+        std::string before = std::exchange(bytes, "");
+        write();
+        return std::exchange(bytes, before);
+    };
+    std::string points = made([&] {
+        put(8, 2, false);
+        for (int i = 0; i < 8; ++i) real(float(i & 1), false), real(float(i >> 1 & 1) * 2, false), real(float(i >> 2) * 3, false);
+    });
+    std::string use = chunk(0x4130, made([&] { bytes += "Red", put(0, 1, false), put(2, 2, false), put(0, 2, false), put(1, 2, false); }));
+    std::string triangles = made([&] {
+        put(12, 2, false);
+        for (auto& f : faces)
+            for (int k : {1, 2}) put(uint32_t(f[0]), 2, false), put(uint32_t(f[k + 1]), 2, false), put(uint32_t(f[k]), 2, false), put(7, 2, false);
+    }) + use;
+    std::string red = chunk(0xafff, chunk(0xa000, std::string("Red\0", 4)) + chunk(0xa020, chunk(0x11, "\xff" + std::string(2, '\0'))));
+    std::string object = chunk(0x4000, std::string("Box\0", 4) + chunk(0x4100, chunk(0x4110, points) + chunk(0x4120, triangles)));
+    std::string whole = chunk(0x4d4d, chunk(0x3d3d, red + object));
+    std::vector<uint8_t> studio(whole.begin(), whole.end());
+    CHECK(is3ds(studio) && !isA3d(studio));
+    Model s = read3ds(studio);
+    CHECK(s.parts.size() == 1 && s.parts[0].faces.size() == 12 && s.materials.size() == 1 && s.parts[0].materials[1] == 0 && s.parts[0].materials[2] == -1);
+    CHECK(close(s.parts[0].points[7].y, 3) && close(s.parts[0].points[7].z, -2));
+    Result t;
+    t.report = convertModel(s, {}, t.document);
+    CHECK(t.report.triangles == 12 && t.report.materials == 2 && t.says("\"baseColorFactor\":[1,0,0,1]"));
+}
+
 void files() {
     namespace fs = std::filesystem;
     fs::path dir = fs::temp_directory_path() / ("rd4-to-gltf-test-" + std::to_string(std::hash<std::string>{}(fs::current_path().string())));
@@ -241,7 +403,8 @@ void files() {
 int main() {
     const std::pair<const char*, void (*)()> tests[] = {
         {"chunks", chunks}, {"primitives", primitives}, {"materials", materials}, {"pictures", pictures}, {"movement", movement},
-        {"hidden", hidden}, {"bare instance", bareInstance}, {"cameras and lights", camerasAndLights}, {"free forms", freeForms}, {"files", files}};
+        {"hidden", hidden}, {"bare instance", bareInstance}, {"cameras and lights", camerasAndLights}, {"free forms", freeForms}, {"first version", firstVersion},
+        {"models", models}, {"files", files}};
     for (auto& [name, test] : tests) {
         try {
             test();

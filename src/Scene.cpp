@@ -1,7 +1,10 @@
 #include "Scene.hpp"
 
+#include <algorithm>
+#include <cstdio>
 #include <functional>
 #include <stdexcept>
+#include <string>
 
 namespace rd4 {
 namespace {
@@ -130,6 +133,92 @@ Object readObject(const Chunk& c) {
         for (const Chunk* k : so->chunks())
             if (k->chunk("tran") || k->has("nm") || k->has("ob")) o.children.push_back(readObject(*k));
     return o;
+}
+
+Chunk leaf(std::string tag, std::initializer_list<double> numbers) {
+    Chunk c;
+    c.tag = std::move(tag), c.leaf = true;
+    for (double n : numbers) {
+        char text[40];
+        std::snprintf(text, sizeof text, "%s%.10g", c.value.empty() ? "" : ",", n);
+        c.value += text;
+    }
+    return c;
+}
+
+// The first version (vs "1.0", .rd3) keeps an object's frame in "ma": three rows of the rotation
+// and the position, then the scales along the axes and the uniform one. Rewrites it as the later
+// versions have it. What differs besides the form:
+//
+//  * The scales along the axes are relative to those of the shape above, but act on the shape only.
+//  * The uniform scale of any parent, not only of a group, also scales the places of its children.
+//  * The hot point "hp" is in the shape's own units, before all scales.
+struct OldParent {
+    V3 scale{1, 1, 1}, hotPoint, scaledHotPoint;
+    double uniform = 1;
+};
+
+void modernize(Chunk& c, const OldParent& parent) {
+    if (c.tag == "li" && !c.has("nm"))
+        if (auto lamp = std::find_if(c.items.begin(), c.items.end(), [](auto& k) { return !k.leaf; }); lamp != c.items.end()) {
+            // Lights had their names and frames inside.
+            Chunk lite;
+            lite.tag = "lite";
+            for (auto it = lamp->items.begin(); it != lamp->items.end();)
+                if (it->leaf && (it->tag == "nm" || it->tag == "ma" || it->tag == "hp")) c.items.push_back(*it), it = lamp->items.erase(it);
+                else ++it;
+            lite.items.splice(lite.items.end(), c.items, lamp);
+            c.items.push_front(std::move(lite));
+        }
+    OldParent own;
+    if (auto m = c.numbers("ma"); m && m->size() >= 16 && !c.chunk("tran")) {
+        const auto& v = *m;
+        V3 hot = vec(&c, "hp", {}), relative{v[12], v[13], v[14]};
+        own.scale = {parent.scale.x * relative.x, parent.scale.y * relative.y, parent.scale.z * relative.z};
+        own.hotPoint = hot, own.scaledHotPoint = {hot.x * relative.x, hot.y * relative.y, hot.z * relative.z};
+        double uniform = parent.uniform * v[15];
+        V3 at = parent.scaledHotPoint + (V3{v[3], v[7], v[11]} - parent.hotPoint) * parent.uniform;
+        Chunk tran;
+        tran.tag = "tran";
+        tran.items.push_back(leaf("po", {at.x, at.y, at.z}));
+        tran.items.push_back(leaf("hp", {own.scaledHotPoint.x, own.scaledHotPoint.y, own.scaledHotPoint.z}));
+        tran.items.push_back(leaf("Scal", {uniform}));
+        tran.items.push_back(leaf("mat", {v[0], v[1], v[2], v[4], v[5], v[6], v[8], v[9], v[10]}));
+        c.items.push_back(std::move(tran));
+        bool group = c.tag == "gr";                            // its frame scales what is inside
+        own.uniform = group ? 1 : uniform;
+        if (group) own.scale = parent.scale;                   // written, but without an effect
+        if (!group) {
+            Chunk affi, defo;
+            affi.tag = "affi", defo.tag = "defo";
+            for (int i = 0; i < 3; ++i) affi.items.push_back(leaf(std::string("Sca") + "XYZ"[i], {own.scale[i]}));
+            defo.items.push_back(std::move(affi)), c.items.push_back(std::move(defo));
+        }
+    }
+    for (Chunk& so : c.items)
+        if (so.tag == "so")
+            for (Chunk& k : so.items) modernize(k, own);
+}
+
+void modernize(Chunk& root) {
+    for (Chunk& top : root.items) {
+        if (top.tag != "3DC") continue;
+        if (top.has("ambR") && !top.chunk("reff") && !root.chunk("reff")) {
+            Chunk cobr, ambi, reff;
+            cobr.tag = "cobr", ambi.tag = "ambi", reff.tag = "reff";
+            cobr.items.push_back(leaf("colo", {top.number("ambR", 0), top.number("ambG", 0), top.number("ambB", 0)}));
+            cobr.items.push_back(leaf("brig", {top.number("ambb", 1)}));
+            ambi.items.push_back(std::move(cobr)), reff.items.push_back(std::move(ambi));
+            root.items.push_back(std::move(reff));
+            break;
+        }
+    }
+    for (Chunk& sc : root.items)
+        if (sc.tag == "sc")
+            for (Chunk& tr : sc.items)
+                if (tr.tag == "tr")
+                    for (Chunk& universe : tr.items)
+                        if (!universe.leaf) modernize(universe, {});
 }
 
 double timeValue(const Chunk* c, std::string_view tag, double fallback) {
@@ -308,6 +397,7 @@ const Chunk* Scene::master(const std::string& name) const {
 std::unique_ptr<Scene> readScene(Chunk root) {
     auto s = std::make_unique<Scene>();
     s->root = std::move(root);
+    modernize(s->root);
     const Chunk* sc = s->root.chunk("sc");
     const Chunk* tree = sc ? sc->path({"tr"}) : nullptr;
     if (!tree || !tree->firstChunk()) throw std::runtime_error("no object tree (sc/tr)");

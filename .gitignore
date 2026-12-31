@@ -4,3 +4,4 @@ __pycache__/
 *.glb
 *.gltf
 *.ttf
+/max-maps/

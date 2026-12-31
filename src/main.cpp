@@ -11,14 +11,16 @@
 #include <vector>
 
 #include "Converter.hpp"
+#include "Model.hpp"
 #include "MaxConverter.hpp"
 
 namespace fs = std::filesystem;
 
 namespace {
 
-constexpr const char* kUsage = R"(rd4-to-gltf: converts Ray Dream scenes (.rd4, .rds) and
-3D Studio MAX scenes of R1 to R3 (.max) to glTF 2.0
+constexpr const char* kUsage = R"(rd4-to-gltf: converts Ray Dream scenes (.rd3, .rd4, .rds),
+3D Studio MAX scenes of R1 to R3 (.max), and models of Amapi (.a3d) and
+3D Studio (.3ds) to glTF 2.0
 
 Usage: rd4-to-gltf [options] INPUT [OUTPUT]
        rd4-to-gltf [options] --out-dir DIR INPUT...
@@ -65,7 +67,7 @@ std::string extension(const fs::path& p) {
 
 bool isScene(const fs::path& p) {
     std::string e = extension(p);
-    return e == ".rd4" || e == ".rds" || e == ".max";
+    return e == ".rd3" || e == ".rd4" || e == ".rds" || e == ".max" || e == ".a3d" || e == ".3ds";
 }
 
 rd4::ConvertReport convertFile(const fs::path& in, const rd4::ConvertOptions& options, rd4::GltfDocument& document) {
@@ -73,9 +75,14 @@ rd4::ConvertReport convertFile(const fs::path& in, const rd4::ConvertOptions& op
     std::vector<uint8_t> head(512);
     file.read(reinterpret_cast<char*>(head.data()), std::streamsize(head.size()));
     head.resize(size_t(file.gcount()));
-    if (rd4::max::File::recognizes(head)) {
+    auto whole = [&] {
         file.clear(), file.seekg(0);
-        std::vector<uint8_t> all{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+        return std::vector<uint8_t>{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    };
+    if (rd4::isA3d(head)) return rd4::convertModel(rd4::readA3d(whole()), options, document);
+    if (rd4::is3ds(head)) return rd4::convertModel(rd4::read3ds(whole()), options, document);
+    if (rd4::max::File::recognizes(head)) {
+        std::vector<uint8_t> all = whole();
         rd4::max::Scene scene(std::move(all));
         return rd4::convertMax(scene, in.parent_path().string(), options, document);
     }

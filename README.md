@@ -1,8 +1,9 @@
 # rd4-to-gltf
 
-Converts scenes of Ray Dream Designer 3 (`.rd4`) and Ray Dream Studio 4/5 (`.rds`) to glTF 2.0:
+Converts scenes of Ray Dream Designer 3 (`.rd3`, `.rd4`) and Ray Dream Studio 4/5 (`.rds`) to glTF 2.0:
 geometry, materials, textures, texts, lights, cameras and animations. Scenes of 3D Studio MAX R1 to
-R3 (`.max`) are converted too, without MAX. C++20, no dependencies.
+R3 (`.max`) are converted too, without MAX, and so are the plain models of Amapi (`.a3d`) and
+3D Studio for DOS (`.3ds`). C++20, no dependencies.
 
     cmake -B build
     cmake --build build -j3
@@ -55,6 +56,13 @@ and other post effects. Shadows and reflections are up to the viewer.
 
 What is approximated or left out is listed in [docs/max.md](docs/max.md). The converter
 warns about it, except for effects such as flares, which are not looked at.
+
+### Models
+
+`.a3d` and `.3ds` files give their meshes with normals; edges that are marked as sharp or bend by more
+than 40 degrees stay sharp. `.3ds` materials give their colour only. Amapi's construction curves are
+left out beside surfaces, `--hidden` keeps them; a file with nothing but curves becomes lines. These
+files have no lights and cameras of their own that would be converted.
 
 ## Things to know
 

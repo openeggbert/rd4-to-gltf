@@ -95,3 +95,26 @@ right size, order and speed but not the same outline *(fitted)*.
 Of 674 frames compared with Ray Dream's renders, outlines overlap by 98.4 % and colours differ
 by 3.5 % in the median. The larger differences are texts whose font is missing, the explosion, fog,
 the tips of leaves, and floors that combine a strong bump with a reflection.
+
+## The first version (`.rd3`)
+
+Files with `vs "1.0"` have the same syntax. `modernize` in `src/Scene.cpp` rewrites them in the later
+form. It was found from a scene that exists in both, and gives the same frames to 0.001 units.
+
+* An object's frame is `ma`: three rows of the rotation and the position, then the scales along x, y
+  and z and the uniform one; and `hp`, the hot point in the shape's own units, before all scales.
+* The scales along the axes are relative to those of the next shape above; they act on shapes, not on
+  the places of children. The uniform scale of every parent acts on the places of its children too.
+  A child's position counts from the parent's `hp` as it is written.
+* A free form's path is a list of `v3`: point, handle, handle, point and so on. `evt`, `evb`, `evl` and
+  `evr` are the places of the envelopes' handles in space; the points have scales (`sct`, `scb`, `scl`,
+  `scr`) in their section.
+* A texture map is `CMap`: the bitmap itself and its placement. Lights keep `nm`, `ma` and `hp` inside
+  the lamp. The ambient light is `ambR`, `ambG`, `ambB` times `ambb` in the head.
+
+## Amapi (`.a3d`) and 3D Studio (`.3ds`)
+
+See the head of `src/Model.cpp`. Of the 105 Amapi files seen, all are read. Not used: the 20 bytes
+after the counts of `blokgeom`, `bloktmpi` (a box?), `blokref` (what a shape was made from?), units,
+views and measures. Of `.3ds` only the meshes and the materials' names and colours are read; one file
+was seen.

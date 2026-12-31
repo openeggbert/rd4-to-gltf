@@ -276,11 +276,68 @@ void blend(Sweep::Section& a, const Sweep::Section& b, double f) {
     }
 }
 
+// Ray Dream Designer's first files list the path and the sides as points in space: a point, the
+// handle after it, the handle before the next one, the next point and so on. Each has the places of
+// the envelopes ("evt", "evb", "evl", "evr"); the points have their scales in the section ("sct" ...).
+Sweep oldSweep(const Chunk& ph, bool pipeline) {
+    Sweep sweep;
+    sweep.pipeline = pipeline;
+    auto vec = [](const Chunk& c, const std::string& tag) {
+        auto v = c.numbers(tag.c_str());
+        return v && v->size() >= 3 ? V3{(*v)[0], (*v)[1], (*v)[2]} : V3{};
+    };
+    auto list = ph.chunks("v3");
+    for (size_t i = 0; i < list.size(); i += 3) {
+        Sweep::Point p;
+        p.at = p.next = p.previous = vec(*list[i], "p3");
+        if (i > 0) p.previous = vec(*list[i - 1], "p3");
+        if (i + 1 < list.size()) p.next = vec(*list[i + 1], "p3");
+        if (const Chunk* cs = list[i]->chunk("cs")) {
+            p.filled = cs->integer("fl", 0) == 1;
+            if (const Chunk* pv = cs->chunk("pv")) readSection(*pv, p.section);
+            p.top.value = cs->number("sct", 1), p.bottom.value = cs->number("scb", 1);
+            p.left.value = cs->number("scl", 1), p.right.value = cs->number("scr", 1);
+        }
+        sweep.points.push_back(std::move(p));
+    }
+    // The handles of the envelopes: how far along the path they are, and how far from it.
+    Frame frame;
+    for (size_t i = 0; i < sweep.points.size(); ++i) {
+        Sweep::Point& p = sweep.points[i];
+        if (SampledSection s = sampleSection(p.section, 8); !s.empty()) frame = frameOf(s);
+        for (bool after : {false, true}) {
+            size_t other = after ? i + 1 : i - 1, at = after ? 3 * i + 1 : 3 * i - 1;
+            if (other >= sweep.points.size() || at >= list.size()) continue;
+            V3 chord = normalized(sweep.points[other].at - p.at, {0, 1, 0}), way = normalized((after ? p.next : p.previous) - p.at, chord);
+            struct {
+                const char* tag;
+                Sweep::Envelope* e;
+                int axis;
+                double sign, extent;
+            } sides[] = {{"evt", &p.top, 2, 1, frame.high.y - frame.middle.y}, {"evb", &p.bottom, 2, -1, frame.middle.y - frame.low.y},
+                         {"evl", &p.left, 0, 1, frame.middle.x - frame.low.x}, {"evr", &p.right, 0, -1, frame.high.x - frame.middle.x}};
+            for (auto& s : sides) {
+                V3 off = vec(*list[at], s.tag) - p.at;
+                double middle = s.axis == 2 ? frame.middle.y : -frame.middle.x, far, scale;
+                if (pipeline) {
+                    far = dot(off, way), scale = length(off - way * far);
+                } else {                                     // sections lie across Y
+                    far = std::abs(way.y) > 0.1 ? off.y / way.y : 0;
+                    scale = s.sign * (off[s.axis] - way[s.axis] * far - middle);
+                }
+                (after ? s.e->next : s.e->previous) = {s.extent > 1e-9 ? scale / s.extent : s.e->value, far};
+            }
+        }
+    }
+    return sweep;
+}
+
 }  // namespace
 
 Sweep readSweep(const Chunk& master) {
     const Chunk* ph = master.chunk("ph");
     if (!ph) throw std::runtime_error("free form without a path");
+    if (ph->chunks("sap").empty() && !ph->chunks("v3").empty()) return oldSweep(*ph, master.integer("pi", 0) != 0);
     Sweep sweep;
     sweep.pipeline = master.integer("pi", 0) != 0;
     auto vec = [](const Chunk& c, const char* tag) {

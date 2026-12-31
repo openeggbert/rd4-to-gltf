@@ -186,6 +186,7 @@ std::shared_ptr<const Image> ShaderReader::picture(const Chunk* cmap) {
     if (mdta)
         if (auto* refn = mdta->text("REFN"))
             if (auto it = scene_.images.find(*refn); it != scene_.images.end()) data = it->second;
+    if (!data && cmap && cmap->has("w")) data = cmap;       // the first version keeps it in place
     if (!data) {
         warnings.push_back("a texture map's picture is missing");
         return nullptr;
@@ -228,11 +229,12 @@ ShaderNode ShaderReader::node(const Chunk& c) {
         if (auto a = animated("VALU"); a && !a->empty()) v = (*a)[0];
         n.colour = {v, v, v};
     } else if (c.tag == "smap") {
-        n.picture = picture(c.chunk("CMAp"));
+        const Chunk* old = c.chunk("CMap");                    // of the first version: the picture and its placement
+        n.picture = picture(old ? old : c.chunk("CMAp"));
         if (!n.picture) return n;
         n.kind = K::Map;
         n.whiteIsTransparent = c.integer("whit", 0) == 1;
-        if (const Chunk* m = c.chunk("MInf")) {
+        if (const Chunk* m = old ? old : c.chunk("MInf")) {
             Placement& p = n.placement;
             p.tile = m->integer("tile", 0) == 1, p.mirrorTiles = m->integer("seam", 0) == 1;
             p.flipH = m->integer("flph", 0) == 1, p.flipV = m->integer("flpv", 1) == 1;
