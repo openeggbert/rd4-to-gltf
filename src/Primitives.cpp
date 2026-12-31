@@ -191,7 +191,7 @@ Mesh meshForm(const Chunk& master) {
     for (const Chunk* v : pm->chunk("Vrts")->chunks("VerD")) {
         MeshVertex x;
         if (auto p = v->numbers("Posn"); p && p->size() >= 3) x.position = {(*p)[0], (*p)[1], (*p)[2]};
-        if (auto p = v->numbers("UV"); p && p->size() >= 2) x.surface = {(*p)[0], (*p)[1]}, x.image = {(*p)[1], (*p)[0]};
+        if (auto p = v->numbers("UV"); p && p->size() >= 2) x.image = {(*p)[0], (*p)[1]}, x.surface = {(*p)[1], (*p)[0]};
         source.push_back(x);
     }
     Mesh m;
