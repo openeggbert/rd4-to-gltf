@@ -1,1 +1,6 @@
-
+add_executable(rd4gltf-tests tests.cpp)
+target_link_libraries(rd4gltf-tests PRIVATE rd4gltf)
+add_test(NAME scenes COMMAND rd4gltf-tests)
+add_test(NAME help COMMAND rd4-to-gltf --help)
+add_test(NAME no-input COMMAND rd4-to-gltf)
+set_tests_properties(no-input PROPERTIES WILL_FAIL TRUE)

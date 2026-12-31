@@ -9,7 +9,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-option(RD4_BUILD_TESTS "Build the tests and the comparison renderer" ON)
+option(RD4_BUILD_TESTS "Build the tests" ON)
 
 add_library(rd4gltf STATIC
   src/Bake.cpp
