@@ -27,6 +27,7 @@ struct Body {
 
 struct Knot {
     V3 in, point, out;
+    bool corner = false;              // straight towards both neighbours
 };
 struct Spline {
     std::vector<Knot> knots;
@@ -55,6 +56,7 @@ private:
     struct Context {                  // of one modifier on one object
         Affine frame;                 // from the object to the modifier
         V3 low, high;                 // the object's box there
+        const Chunk* data = nullptr;  // what else the modifier keeps for it
     };
     Shaped build(const Object& object, double t) const;
     Body boolean(const Object& object, double t) const;
@@ -80,6 +82,9 @@ enum class Operation { Union, Intersection, Difference };
 Body combine(const Body& a, const Body& b, Operation operation);
 
 // MaxShapes.cpp
+// Repeats what was edited; false when some of it is not understood.
+bool editSpline(Shape& shape, const Chunk& data);
+
 std::optional<Shape> readShape(const Object& object, const Parameters& first, const Parameters& second, double t);
 Body extrude(const Shape& shape, const Parameters& p, double t);
 Body bevel(const Shape& shape, const Parameters& p, double t);

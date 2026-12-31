@@ -239,6 +239,8 @@ def render(g, size, time=0.0, camera=None, samples=3, lit=True, shadows=True, of
         c = g.json['cameras'][g.nodes[i]['camera']]
         return c.get('name') == camera if camera else c.get('extras', {}).get('active', False)
     view = next((i for i in cams if wanted(i)), None)
+    if view is None and not camera and cams:
+        view = cams[0]
     if view is None:
         raise ValueError('no such camera: %s' % camera)
     cam = g.json['cameras'][g.nodes[view]['camera']]

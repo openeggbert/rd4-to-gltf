@@ -313,6 +313,7 @@ Geometry::Shaped Geometry::build(const Object& o, double t) const {
                         for (int k = 0; k < 3; ++k) rows[r][k] = f->bytes.get<float>(size_t(4 * (3 * r + k)));
                     context.frame = {M3::columns(rows[0], rows[1], rows[2]), rows[3]};
                 }
+                context.data = contexts[size_t(slot)]->child(0x2512);
                 if (auto* box = contexts[size_t(slot)]->child(0x2511))
                     for (int k = 0; k < 3; ++k)
                         context.low[k] = box->bytes.get<float>(size_t(4 * k)), context.high[k] = box->bytes.get<float>(size_t(12 + 4 * k));
@@ -347,7 +348,10 @@ void Geometry::modify(Shaped& s, const Object& m, const Context& context, double
     for (auto& [slot, r] : m.references)
         if (auto* o = scene_.file.object(r); o && (o->id.super == kParamBlock || o->id.super == kParamBlock2)) p = Parameters(scene_.controls, o);
     if (s.shape) {
-        if (m.id.a == kEditSpline) return;
+        if (m.id.a == kEditSpline) {
+            if (context.data && !editSpline(*s.shape, *context.data)) warn_("not all the edits of the modifier \"" + m.className + "\" are read");
+            return;
+        }
         if (m.id.a == kExtrude) s.body = extrude(*s.shape, p, t);
         else if (m.id.a == kBevel) s.body = bevel(*s.shape, p, t);
         else if (m.id.a == kLathe) s.body = lathe(*s.shape, p, gizmo(m, context, t, false), t);
@@ -384,9 +388,11 @@ void Geometry::modify(Shaped& s, const Object& m, const Context& context, double
         // The classic kinds round the corners by a strength; NURMS go all the way.
         if (b.faces.size() < 20000) smoothen(b, p.integer(9) == 2 ? 1 : std::clamp(2 * p.number(0, t, 0.5), 0.0, 1.0));
         break;
-    case kTessellate:
     case kEditMesh:
-        break;                        // only more faces; or edits that are not read
+        if (context.data) warn_("the edits of the modifier \"" + m.className + "\" are not read");
+        break;
+    case kTessellate:                 // only more faces
+        break;
     default:
         warn_("the modifier \"" + m.className + "\" is not supported");
     }

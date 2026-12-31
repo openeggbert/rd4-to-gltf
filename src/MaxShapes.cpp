@@ -7,20 +7,27 @@ namespace {
 
 enum : uint32_t { kLine = 0x1040, kSplineShape = 0xa, kText = 0x1993, kCircle = 0x1999 };
 
+Spline readSpline(const Chunk& c) {
+    Spline s;
+    auto point = [](const Bytes& b, size_t at) { return V3{b.get<float>(at), b.get<float>(at + 4), b.get<float>(at + 8)}; };
+    if (auto* k = c.child(0x290a)) {                       // type, line, length, then point, in, out and a number
+        for (size_t at = 0; at + 52 <= k->bytes.size; at += 52)
+            s.knots.push_back({point(k->bytes, at + 24), point(k->bytes, at + 12), point(k->bytes, at + 36), k->bytes.get<uint32_t>(at) == 1});
+    } else if (auto* old = c.child(0x290c)) {              // in, point, out
+        for (size_t at = 0; at + 36 <= old->bytes.size; at += 36)
+            s.knots.push_back({point(old->bytes, at), point(old->bytes, at + 12), point(old->bytes, at + 24)});
+        if (auto* kinds = c.child(0x2908); kinds && kinds->bytes.size >= 12 * s.knots.size())
+            for (size_t i = 0; i < s.knots.size(); ++i) s.knots[i].corner = kinds->bytes.get<uint32_t>(12 * i) == 1;
+    }
+    if (auto* closed = c.child(0x290d)) s.closed = closed->bytes.get<uint32_t>(0) & 1;
+    return s;
+}
+
 std::vector<Spline> readSplines(const Chunk& shape) {
     std::vector<Spline> out;
     for (auto& c : shape.children) {
         if (c.type != 0x1010) continue;
-        Spline s;
-        auto point = [](const Bytes& b, size_t at) { return V3{b.get<float>(at), b.get<float>(at + 4), b.get<float>(at + 8)}; };
-        if (auto* k = c.child(0x290a)) {                       // type, line, length, then point, in, out and a number
-            for (size_t at = 0; at + 52 <= k->bytes.size; at += 52)
-                s.knots.push_back({point(k->bytes, at + 24), point(k->bytes, at + 12), point(k->bytes, at + 36)});
-        } else if (auto* old = c.child(0x290c)) {              // in, point, out
-            for (size_t at = 0; at + 36 <= old->bytes.size; at += 36)
-                s.knots.push_back({point(old->bytes, at), point(old->bytes, at + 12), point(old->bytes, at + 24)});
-        }
-        if (auto* closed = c.child(0x290d)) s.closed = closed->bytes.get<uint32_t>(0) & 1;
+        Spline s = readSpline(c);
         if (s.knots.size() > 1) out.push_back(std::move(s));
     }
     return out;
@@ -182,6 +189,53 @@ Body stack(const Shape& shape, const std::vector<Level>& levels, bool startCap, 
 }
 
 }  // namespace
+
+// The modifier keeps a list of everything that was done. An insertion has the whole spline before
+// and after it, a move the way of every point.
+bool editSpline(Shape& shape, const Chunk& data) {
+    const Chunk* list = data.child(0x1000);
+    if (!list) return data.children.empty();
+    enum : uint16_t { kMove = 0x20a0, kInsert = 0x2110 };
+    auto whole = [](const Chunk& c) { return c.type == kInsert && c.child(0x1000) && c.child(0x1090); };
+    std::vector<size_t> start(shape.splines.size(), 0);          // the last time each spline is whole
+    for (size_t i = 0; i < list->children.size(); ++i) {
+        auto& c = list->children[i];
+        if (!whole(c)) continue;
+        uint32_t which = c.child(0x1000)->bytes.get<uint32_t>(0);
+        if (which >= shape.splines.size()) return false;
+        Spline s = readSpline(*c.child(0x1090));
+        if (s.knots.size() < 2) return false;
+        shape.splines[which] = std::move(s), start[which] = i;
+    }
+    if (start.empty()) return false;
+    for (size_t i = *std::min_element(start.begin(), start.end()); i < list->children.size(); ++i) {
+        auto& c = list->children[i];
+        bool selection = c.type < 0x20a0 || c.type == 0x1000;
+        if (selection || whole(c)) continue;
+        const Chunk* way = c.type == kMove ? c.child(0x1000) : nullptr;
+        while (way && !way->children.empty()) way = &way->children[0];
+        // Of more than one spline it is not known how they follow each other.
+        if (!way || shape.splines.size() != 1 || way->bytes.get<uint32_t>(8) != 3 * shape.splines[0].knots.size() ||
+            way->bytes.size < 12 + 36 * shape.splines[0].knots.size())
+            return false;
+        size_t at = 12;
+        for (auto& k : shape.splines[0].knots)
+            for (V3* p : {&k.in, &k.point, &k.out}) {
+                *p += V3{way->bytes.get<float>(at), way->bytes.get<float>(at + 4), way->bytes.get<float>(at + 8)};
+                at += 12;
+            }
+        auto& knots = shape.splines[0].knots;
+        size_t n = knots.size();
+        for (size_t k = 0; k < n; ++k) {
+            Knot& q = knots[k];
+            if (!q.corner) continue;
+            bool closed = shape.splines[0].closed;
+            q.in = k || closed ? lerp(q.point, knots[(k + n - 1) % n].point, 1.0 / 3) : q.point;
+            q.out = k + 1 < n || closed ? lerp(q.point, knots[(k + 1) % n].point, 1.0 / 3) : q.point;
+        }
+    }
+    return true;
+}
 
 std::optional<Shape> readShape(const Object& o, const Parameters& first, const Parameters& second, double t) {
     Shape s;

@@ -47,6 +47,52 @@ std::optional<Surface> read(const Object& o) {
     return s;
 }
 
+// The other kind of surface has an object for each of its control points. Where it is closed, the
+// point at the seam is not kept: it lies between its neighbours.
+std::optional<Surface> readPoints(const File& file, const Object& o) {
+    const Chunk* c = o.child(0x17ad);
+    const Chunk *head = c ? c->child(0xbb8) : nullptr, *list = c ? c->child(0x4d2) : nullptr;
+    if (!head || !list) return std::nullopt;
+    auto number = [&](size_t i) { return head->bytes.get<int32_t>(4 * i); };
+    int nu = number(0), nv = number(1), orderU = number(3), orderV = number(4), ku = number(5), kv = number(6);
+    Surface s;
+    s.degreeU = orderU - 1, s.degreeV = orderV - 1;
+    if (nu < 2 || nv < 2 || nu > 4096 || nv > 4096 || s.degreeU < 1 || s.degreeV < 1 || ku < 0 || kv < 0) return std::nullopt;
+    s.countU = ku - orderU, s.countV = kv - orderV;
+    bool closedU = s.countU == nu + 2, closedV = s.countV == nv + 2;
+    if ((!closedU && s.countU != nu) || (!closedV && s.countV != nv) || head->bytes.size < 36 + 8 * size_t(ku + kv) ||
+        list->bytes.size < 8 + 4 * size_t(nu) * size_t(nv))
+        return std::nullopt;
+    for (int i = 0; i < ku + kv; ++i) (i < ku ? s.knotsU : s.knotsV).push_back(head->bytes.get<double>(36 + 8 * size_t(i)));
+    size_t count = size_t(s.countU) * size_t(s.countV);
+    s.points.resize(count), s.weights.resize(count, 1);
+    auto at = [&](int u, int v) { return size_t(u) * size_t(s.countV) + size_t(v); };
+    for (int v = 0; v < nv; ++v)
+        for (int u = 0; u < nu; ++u) {
+            auto* point = file.object(list->bytes.get<int32_t>(8 + 4 * (size_t(v) * size_t(nu) + size_t(u))));
+            const Chunk* place = nullptr;
+            if (point)
+                for (auto& k : point->chunk->children)
+                    if (k.type == 0x7d0 && k.bytes.size >= 36) place = &k;
+            if (!place) return std::nullopt;
+            size_t to = at(u + closedU, v + closedV);
+            s.points[to] = {place->bytes.get<double>(4), place->bytes.get<double>(12), place->bytes.get<double>(20)};
+            s.weights[to] = place->bytes.get<double>(28);
+        }
+    auto seam = [&](const std::vector<double>& knots, int degree, int n, auto index) {
+        double first = knots[size_t(degree + 1)] - knots[size_t(degree)], last = knots[size_t(n)] - knots[size_t(n - 1)];
+        double f = first + last > 0 ? first / (first + last) : 0.5;
+        size_t a = index(1), b = index(n - 2);
+        s.points[index(0)] = s.points[index(n - 1)] = lerp(s.points[a], s.points[b], f);
+        s.weights[index(0)] = s.weights[index(n - 1)] = s.weights[a] * (1 - f) + s.weights[b] * f;
+    };
+    if (closedV)
+        for (int u = 0; u < s.countU; ++u) seam(s.knotsV, s.degreeV, s.countV, [&](int v) { return at(u, v); });
+    if (closedU)
+        for (int v = 0; v < s.countV; ++v) seam(s.knotsU, s.degreeU, s.countU, [&](int u) { return at(u, v); });
+    return s;
+}
+
 // The span of the knots that holds a parameter, and the functions that are not zero there.
 std::pair<int, std::vector<double>> basis(const std::vector<double>& knots, int count, int degree, double t) {
     int span = degree;
@@ -97,7 +143,7 @@ Body nurbs(const File& file, const Object& object) {
     std::set<int> seen;
     std::function<void(const Object&, int)> walk = [&](const Object& o, int depth) {
         if (o.id.super == kGeometry && o.id.a == 0x91919191)
-            if (auto s = read(o)) {
+            if (auto s = o.child(0x17ad) ? readPoints(file, o) : read(o)) {
                 auto us = steps(s->knotsU, s->countU, s->degreeU), vs = steps(s->knotsV, s->countV, s->degreeV);
                 double size = 0;
                 for (auto& p : s->points) size = std::max(size, length(p - s->points[0]));
