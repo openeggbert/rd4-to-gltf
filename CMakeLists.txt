@@ -24,6 +24,7 @@ add_library(rd4gltf STATIC
   src/MaxConverter.cpp
   src/MaxFile.cpp
   src/MaxGeometry.cpp
+  src/MaxNurbs.cpp
   src/MaxPrimitives.cpp
   src/MaxScene.cpp
   src/MaxShapes.cpp

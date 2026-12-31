@@ -241,7 +241,8 @@ std::optional<Shape> readShape(const Object& o, const Parameters& first, const P
         }
         double widest = *std::max_element(widths.begin(), widths.end());
         for (size_t i = 0; i < lines.size(); ++i) {
-            double shift = where == 1 ? (widest - widths[i]) / 2 : where == 2 ? widest - widths[i] : 0;
+            // The whole text is centred on its origin.
+            double shift = (where == 1 ? (widest - widths[i]) / 2 : where == 2 ? widest - widths[i] : 0) - widest / 2;
             for (auto& g : lines[i]) {
                 for (auto& k : g.knots) k.in.x += shift, k.point.x += shift, k.out.x += shift;
                 s.splines.push_back(std::move(g));

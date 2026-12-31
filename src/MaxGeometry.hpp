@@ -67,9 +67,13 @@ private:
 };
 
 Affine inverse(const Affine& a);
+double noise(V3 p);                   // about -1..1
 
 // MaxPrimitives.cpp: false when it is not one of the parametric primitives.
 bool primitive(const Object& object, const Parameters& p, double t, Body& out);
+
+// MaxNurbs.cpp: the surfaces of a NURBS object; empty when it does not keep them.
+Body nurbs(const File& file, const Object& object);
 
 // MaxBoolean.cpp
 enum class Operation { Union, Intersection, Difference };

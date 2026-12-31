@@ -132,28 +132,9 @@ void mapCoordinates(Body& b, const Affine& to, Mapping kind, V3 tiles, const std
     }
 }
 
-uint32_t hashed(uint32_t v) {
-    v = (v ^ v >> 16) * 0x45d9f3b, v = (v ^ v >> 16) * 0x45d9f3b;
-    return v ^ v >> 16;
-}
-// Perlin's noise. MAX's own table of gradients is not known, so its bumps lie elsewhere.
-double noise(V3 p) {
-    auto fade = [](double t) { return t * t * (3 - 2 * t); };
-    int x = int(std::floor(p.x)), y = int(std::floor(p.y)), z = int(std::floor(p.z));
-    double fx = p.x - x, fy = p.y - y, fz = p.z - z, sum = 0;
-    for (int i = 0; i < 8; ++i) {
-        int dx = i & 1, dy = i >> 1 & 1, dz = i >> 2;
-        uint32_t h = hashed(uint32_t(x + dx) * 73856093u ^ uint32_t(y + dy) * 19349663u ^ uint32_t(z + dz) * 83492791u);
-        V3 g = normalized(V3{double(h & 1023) - 511.5, double(h >> 10 & 1023) - 511.5, double(h >> 20 & 1023) - 511.5});
-        double weight = (dx ? fade(fx) : 1 - fade(fx)) * (dy ? fade(fy) : 1 - fade(fy)) * (dz ? fade(fz) : 1 - fade(fz));
-        sum += weight * dot(g, V3{fx - dx, fy - dy, fz - dz});
-    }
-    return 1.5 * sum;
-}
-
-// Catmull and Clark's subdivision on triangles joined to quads where MAX would show none of the
-// edges is not possible any more here, so this is Loop's scheme, which keeps triangles.
-void smoothen(Body& b) {
+// Loop's subdivision, in place of MAX's own scheme. "Strength" is how far the points move from
+// the flat faces to it.
+void smoothen(Body& b, double strength) {
     using Edge = std::pair<uint32_t, uint32_t>;
     auto edge = [](uint32_t p, uint32_t q) { return p < q ? Edge{p, q} : Edge{q, p}; };
     std::map<Edge, std::vector<uint32_t>> opposite;
@@ -170,7 +151,7 @@ void smoothen(Body& b) {
         V3 m = (p + q) * 0.5;
         if (across.size() == 2) m = (p + q) * 0.375 + (b.points[across[0]] + b.points[across[1]]) * 0.125;
         middle[e] = uint32_t(points.size());
-        points.push_back(m);
+        points.push_back(lerp((p + q) * 0.5, m, strength));
     }
     for (size_t i = 0; i < b.points.size(); ++i) {
         if (border[i] == 2) points[i] = b.points[i] * 0.75 + borders[i] * 0.125;
@@ -179,6 +160,7 @@ void smoothen(Body& b) {
             points[i] = b.points[i] * (1 - n * beta) + sums[i] * beta;
         }
     }
+    for (size_t i = 0; i < b.points.size(); ++i) points[i] = lerp(b.points[i], points[i], strength);
     std::vector<Body::Face> faces;
     for (auto& f : b.faces) {
         uint32_t m[3];
@@ -193,10 +175,34 @@ void smoothen(Body& b) {
         g.v = {m[0], m[1], m[2]}, g.map = {w[0], w[1], w[2]};
         faces.push_back(g);
     }
+    for (auto& f : faces) f.smoothing = 1;       // the result is smooth all over
     b.points = std::move(points), b.faces = std::move(faces);
 }
 
 }  // namespace
+
+namespace {
+
+uint32_t hashed(uint32_t v) {
+    v = (v ^ v >> 16) * 0x45d9f3b, v = (v ^ v >> 16) * 0x45d9f3b;
+    return v ^ v >> 16;
+}
+}  // namespace
+
+// Perlin's noise. MAX's own table of gradients is not known, so its bumps lie elsewhere.
+double noise(V3 p) {
+    auto fade = [](double t) { return t * t * (3 - 2 * t); };
+    int x = int(std::floor(p.x)), y = int(std::floor(p.y)), z = int(std::floor(p.z));
+    double fx = p.x - x, fy = p.y - y, fz = p.z - z, sum = 0;
+    for (int i = 0; i < 8; ++i) {
+        int dx = i & 1, dy = i >> 1 & 1, dz = i >> 2;
+        uint32_t h = hashed(uint32_t(x + dx) * 73856093u ^ uint32_t(y + dy) * 19349663u ^ uint32_t(z + dz) * 83492791u);
+        V3 g = normalized(V3{double(h & 1023) - 511.5, double(h >> 10 & 1023) - 511.5, double(h >> 20 & 1023) - 511.5});
+        double weight = (dx ? fade(fx) : 1 - fade(fx)) * (dy ? fade(fy) : 1 - fade(fy)) * (dz ? fade(fz) : 1 - fade(fz));
+        sum += weight * dot(g, V3{fx - dx, fy - dy, fz - dz});
+    }
+    return 1.5 * sum;
+}
 
 Affine inverse(const Affine& a) {
     double d = a.linear.det();
@@ -329,7 +335,10 @@ Geometry::Shaped Geometry::build(const Object& o, double t) const {
     if (o.id.a == kTargetObject || o.id.super != kGeometry) return s;
     if (const Chunk* mesh = o.child(0x8fe)) s.body = readMesh(*mesh);
     else if (o.id.a == kBoolean || o.id.a == kBoolean2) s.body = boolean(o, t);
-    else if (o.id.a == kNurbs || !primitive(o, p, t, s.body)) warn_("the object type \"" + o.className + "\" is not supported");
+    else if (o.id.a == kNurbs) {
+        s.body = nurbs(file, o);
+        if (s.body.faces.empty()) warn_("the object type \"" + o.className + "\" is not supported");
+    } else if (!primitive(o, p, t, s.body)) warn_("the object type \"" + o.className + "\" is not supported");
     return s;
 }
 
@@ -372,7 +381,8 @@ void Geometry::modify(Shaped& s, const Object& m, const Context& context, double
     }
     case kMeshSmooth:
         warn_("the modifier \"" + m.className + "\" is approximated");
-        if (b.faces.size() < 20000) smoothen(b);
+        // The classic kinds round the corners by a strength; NURMS go all the way.
+        if (b.faces.size() < 20000) smoothen(b, p.integer(9) == 2 ? 1 : std::clamp(2 * p.number(0, t, 0.5), 0.0, 1.0));
         break;
     case kTessellate:
     case kEditMesh:

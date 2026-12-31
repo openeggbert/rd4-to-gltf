@@ -3,6 +3,7 @@
 // - bent bodies, mostly - become morph targets.
 #include "MaxConverter.hpp"
 
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -312,6 +313,9 @@ private:
             return it->second;
         }
         Body b = body(n, moves ? from_ : rest_);
+        const Object* solid = solidMap(n.material);
+        std::optional<Image> painting;
+        if (solid && !b.faces.empty()) painting = solidPicture(*solid, b);
         if (b.faces.empty()) {
             warn("\"" + n.name + "\" has no surface");
             return std::nullopt;
@@ -347,7 +351,7 @@ private:
             Json& attributes = primitive["attributes"];
             attributes["POSITION"] = put([&](auto& v) { return b.points[v.point]; }, true);
             attributes["NORMAL"] = put([&](auto& v) { return normal[v.normal]; }, false);
-            Covering cover = covering(n.material, part, b.mapped, closed);
+            Covering cover = covering(n.material, part, b.mapped, closed, painting ? &*painting : nullptr, n.name);
             for (size_t set = 0; set < cover.coordinates.size(); ++set) {
                 std::vector<float> uv;
                 for (uint32_t v : order) {
@@ -502,9 +506,15 @@ private:
             for (auto& f : found) pictures_.emplace(lower(f.filename().string()), f.string());
         }
         if (auto it = pictures_.find(lower(name)); it != pictures_.end()) return it->second;
+        // Another format, or a name that only goes on.
         std::string stem = lower(fs::path(name).stem().string());
         for (const char* other : {".tif", ".png", ".jpg", ".bmp", ".tga", ".jpeg"})
             if (auto it = pictures_.find(stem + other); it != pictures_.end()) {
+                warn("the picture \"" + name + "\" is missing, \"" + fs::path(it->second).filename().string() + "\" takes its place");
+                return it->second;
+            }
+        for (auto it = pictures_.lower_bound(stem); stem.size() > 3 && it != pictures_.end() && it->first.starts_with(stem); ++it)
+            if (it->first.ends_with(".tif") || it->first.ends_with(".bmp") || it->first.ends_with(".tga")) {
                 warn("the picture \"" + name + "\" is missing, \"" + fs::path(it->second).filename().string() + "\" takes its place");
                 return it->second;
             }
@@ -533,9 +543,169 @@ private:
         return it->second;
     }
 
+    // ---- patterns -----------------------------------------------------------------------------
+
+    enum : uint32_t { kBitmap = 0x240, kNoiseMap = 0x234, kGradient = 0x270, kChecker = 0x200 };
+
+    // The solid pattern that colours an object, if there is one.
+    const Object* solidMap(const Object* material) const {
+        if (!material || material->id != max::ClassId{2, 0, max::kMaterial}) return nullptr;
+        auto* map = max::readMaterial(scene_, *material, rest_).maps[Material::Diffuse].texture;
+        return map && map->id.a == kNoiseMap ? map : nullptr;
+    }
+
+    V3 noiseColour(const Object& map, V3 at) const {
+        max::Parameters p(scene_.controls, scene_.file.reference(map, 1));
+        const max::Chunk* kind = map.child(0x1010);
+        double size = std::max(p.number(0, rest_, 25), 1e-6), levels = p.number(4, rest_, 3);
+        double low = p.number(5, rest_), high = p.number(6, rest_, 1), sum = 0;
+        V3 q = at * (1 / size);
+        switch (kind ? kind->bytes.get<uint32_t>(0) : 0) {
+        case 0: sum = (max::noise(q) + 1) / 2; break;
+        case 1:
+            for (double f = 1; f <= levels; f *= 2) sum += max::noise(q * f) / f;
+            sum = (sum + 1) / 2;
+            break;
+        default:
+            for (double f = 1; f <= levels; f *= 2) sum += std::abs(max::noise(q * f)) / f;
+        }
+        double f = std::clamp((sum - low) / std::max(high - low, 1e-6), 0.0, 1.0);
+        return lerp(p.colour(1, rest_), p.colour(2, rest_, {1, 1, 1}), f);
+    }
+
+    // Paints a solid pattern on the body. The faces are laid out by the side they look to, one
+    // strip a side, and get their coordinates there.
+    Image solidPicture(const Object& map, Body& b) {
+        warn("the pattern \"" + map.className + "\" is painted, and does not have MAX's spots");
+        struct Strip {
+            V3 low{1e300, 1e300, 1e300}, high{-1e300, -1e300, -1e300};
+            int across = 0, up = 1;
+            double y = 0;
+            bool used = false;
+        } strips[6];
+        auto side = [&](const Body::Face& f) {
+            V3 n = cross(b.points[f.v[1]] - b.points[f.v[0]], b.points[f.v[2]] - b.points[f.v[0]]);
+            int axis = std::abs(n.x) > std::abs(n.y) && std::abs(n.x) > std::abs(n.z) ? 0 : std::abs(n.y) > std::abs(n.z) ? 1 : 2;
+            return 2 * axis + (n[axis] > 0);
+        };
+        for (auto& f : b.faces) {
+            Strip& s = strips[side(f)];
+            s.used = true;
+            for (uint32_t v : f.v)
+                for (int i = 0; i < 3; ++i) s.low[i] = std::min(s.low[i], b.points[v][i]), s.high[i] = std::max(s.high[i], b.points[v][i]);
+        }
+        double width = 0, height = 0;
+        for (int i = 0; i < 6; ++i) {
+            Strip& s = strips[i];
+            if (!s.used) continue;
+            s.across = (i / 2 + 1) % 3, s.up = (i / 2 + 2) % 3;
+            if (s.high[s.across] - s.low[s.across] < s.high[s.up] - s.low[s.up]) std::swap(s.across, s.up);
+            s.y = height;
+            width = std::max(width, s.high[s.across] - s.low[s.across]), height += s.high[s.up] - s.low[s.up];
+        }
+        double scale = (opt_.textureSize - 16) / std::max({width, height, 1e-9});
+        int used = 0;
+        for (auto& s : strips) s.y = s.y * scale + 2 * used + 1, used += s.used;      // a gap between the strips
+        Image out(std::clamp(int(width * scale) + 3, 4, 8192), std::clamp(int(height * scale) + 14, 4, 8192), 3);
+        // The whole strip first, as a plane at the side of the body, then each face at its place.
+        auto put = [&](int x, int y, V3 at) {
+            if (x < 0 || y < 0 || x >= out.width || y >= out.height) return;
+            V3 c = noiseColour(map, at);
+            for (int i = 0; i < 3; ++i) out.at(x, y)[i] = uint8_t(std::lround(std::clamp(c[i], 0.0, 1.0) * 255));
+        };
+        for (int i = 0; i < 6; ++i) {
+            Strip& s = strips[i];
+            if (!s.used) continue;
+            for (int y = -1; y <= int((s.high[s.up] - s.low[s.up]) * scale) + 1; ++y)
+                for (int x = 0; x < out.width; ++x) {
+                    V3 at;
+                    at[s.across] = s.low[s.across] + (x - 0.5) / scale, at[s.up] = s.low[s.up] + (y + 0.5) / scale;
+                    at[i / 2] = i % 2 ? s.high[i / 2] : s.low[i / 2];
+                    put(x, int(s.y) + y, at);
+                }
+        }
+        for (auto& f : b.faces) {
+            int i = side(f);
+            Strip& s = strips[i];
+            V2 q[3];
+            for (size_t k = 0; k < 3; ++k) {
+                V3 p = b.points[f.v[k]];
+                q[k] = {(p[s.across] - s.low[s.across]) * scale + 1, (p[s.up] - s.low[s.up]) * scale + int(s.y)};
+                f.map[k] = {q[k].x / out.width, 1 - q[k].y / out.height, 0};
+            }
+            double area = cross(q[1] - q[0], q[2] - q[0]);
+            if (std::abs(area) < 1e-9) continue;
+            V3 p[3] = {b.points[f.v[0]], b.points[f.v[1]], b.points[f.v[2]]};
+            if (p[0][i / 2] == p[1][i / 2] && p[1][i / 2] == p[2][i / 2] && p[0][i / 2] == (i % 2 ? s.high[i / 2] : s.low[i / 2])) continue;
+            for (int y = int(std::min({q[0].y, q[1].y, q[2].y})); y <= int(std::max({q[0].y, q[1].y, q[2].y})) + 1; ++y)
+                for (int x = int(std::min({q[0].x, q[1].x, q[2].x})); x <= int(std::max({q[0].x, q[1].x, q[2].x})) + 1; ++x) {
+                    V2 c{x + 0.5, y + 0.5};
+                    double g = cross(c - q[0], q[2] - q[0]) / area, h = cross(q[1] - q[0], c - q[0]) / area;
+                    if (g < -0.001 || h < -0.001 || g + h > 1.001) continue;
+                    put(x, y, p[0] * (1 - g - h) + p[1] * g + p[2] * h);
+                }
+        }
+        b.mapped = true;
+        return out;
+    }
+
+    // A pattern on the texture coordinates, as a picture.
+    std::optional<Image> pattern(const Object& map) const {
+        const Object* block = scene_.file.reference(map, 1);
+        max::Parameters p(scene_.controls, block);
+        Image out(256, 256, 3);
+        bool gradient = map.id.a == kGradient;
+        if (!gradient && map.id.a != kChecker) return std::nullopt;
+        for (int y = 0; y < out.height; ++y)
+            for (int x = 0; x < out.width; ++x) {
+                double u = (x + 0.5) / out.width, v = 1 - (y + 0.5) / out.height;
+                V3 c;
+                if (gradient) {               // the first colour on top, the second in the middle
+                    double at = p.integer(10) ? std::min(1.0, 2 * std::hypot(u - 0.5, v - 0.5)) : v, middle = std::clamp(p.number(9, rest_, 0.5), 0.001, 0.999);
+                    c = at < middle ? lerp(p.colour(2, rest_), p.colour(1, rest_), at / middle) : lerp(p.colour(1, rest_), p.colour(0, rest_), (at - middle) / (1 - middle));
+                } else {
+                    c = (u < 0.5) == (v < 0.5) ? p.colour(1, rest_) : p.colour(2, rest_, {1, 1, 1});
+                }
+                for (int i = 0; i < 3; ++i) out.at(x, y)[i] = uint8_t(std::lround(std::clamp(c[i], 0.0, 1.0) * 255));
+            }
+        return out;
+    }
+
+    // The slopes of a grey picture as a normal map.
+    std::optional<size_t> bumps(const Object& map, double amount, Tiling& t) {
+        std::vector<std::string> names;
+        if (map.id.a == kBitmap) pictureNames(scene_.file, map, names);
+        std::string path = names.empty() ? "" : findPicture(names[0]);
+        if (path.empty()) return std::nullopt;
+        t = tiling(map);
+        try {
+            Image p = readPicture(load(path)), out(p.width, p.height, 3);
+            auto height = [&](int x, int y) {
+                const uint8_t* q = p.at((x + p.width) % p.width, (y + p.height) % p.height);
+                return (q[0] + q[1] + q[2]) / 765.0;
+            };
+            // MAX's amount is a height in the scene's units, about; the slopes that look alike.
+            double steep = 1.2 * amount;
+            for (int y = 0; y < p.height; ++y)
+                for (int x = 0; x < p.width; ++x) {
+                    V3 n = normalized(V3{(height(x - 1, y) - height(x + 1, y)) * steep, (height(x, y + 1) - height(x, y - 1)) * steep, 1});
+                    for (int i = 0; i < 3; ++i) out.at(x, y)[i] = uint8_t(std::lround((n[i] * 0.5 + 0.5) * 255));
+                }
+            return texture(encodePng(out), fs::path(path).stem().string() + " bumps", t);
+        } catch (const std::exception&) {
+            return std::nullopt;
+        }
+    }
+
     // The picture of a map over a plain colour; nothing when it cannot be shown.
     std::optional<size_t> painted(const Object& map, V3 colour, double amount, Tiling& t) {
-        if (map.id.a != 0x240) {
+        if (auto drawn = pattern(map)) {
+            t = tiling(map);
+            for (size_t i = 0; i < drawn->data.size(); ++i)
+                drawn->data[i] = uint8_t(std::lround(drawn->data[i] * amount + std::clamp(colour[int(i % 3)], 0.0, 1.0) * 255 * (1 - amount)));
+            return texture(encodePng(*drawn), "pattern", t);
+        }
+        if (map.id.a != kBitmap) {
             warn("the map type \"" + map.className + "\" is not supported");
             return std::nullopt;
         }
@@ -556,10 +726,16 @@ private:
                 return texture(file, name, t);
             }
             Image picture = readPicture(file), out(picture.width, picture.height, 3);
+            // A picture in a format without transparency in place of one that may have had it: what
+            // has the colour of the corner is its background.
+            std::string wanted = lower(fs::path(names[0]).extension().string());
+            bool keyed = picture.channels == 3 && lower(fs::path(path).extension().string()) == ".bmp" && (wanted == ".tif" || wanted == ".tga");
+            std::array<uint8_t, 3> key{picture.data[0], picture.data[1], picture.data[2]};
             for (int y = 0; y < out.height; ++y)
                 for (int x = 0; x < out.width; ++x) {
                     const uint8_t* p = picture.at(x, y);
                     double cover = amount * (picture.channels == 4 ? p[3] / 255.0 : 1);
+                    if (keyed && std::equal(key.begin(), key.end(), p)) cover = 0;
                     // Beyond a picture that is not repeated the plain colour shows.
                     if ((!t.wrapU && (x == 0 || x + 1 == out.width)) || (!t.wrapV && (y == 0 || y + 1 == out.height))) cover = 0;
                     for (int c = 0; c < 3; ++c) {
@@ -577,7 +753,8 @@ private:
         }
     }
 
-    Covering covering(const Object* object, uint16_t part, bool mapped, bool closed) {
+    // "Painting" is the picture of a solid pattern, made for one body.
+    Covering covering(const Object* object, uint16_t part, bool mapped, bool closed, const Image* painting, const std::string& body) {
         // A multi/sub-object material: a material for each number.
         if (object && object->id.a == 0x200 && object->id.super == max::kMaterial) {
             std::vector<const Object*> inside;
@@ -585,7 +762,7 @@ private:
                 if (auto* o = scene_.file.object(r); o && o->id.super == max::kMaterial) inside.push_back(o);
             object = inside.empty() ? nullptr : inside[part % inside.size()];
         }
-        std::string id = (object ? std::to_string(object - scene_.file.objects().data()) : "none") + (mapped ? "|mapped" : "") + (closed ? "" : "|open");
+        std::string id = (object ? std::to_string(object - scene_.file.objects().data()) : "none") + (mapped ? "|mapped" : "") + (closed ? "" : "|open") + (painting ? "|" + body : "");
         if (auto it = coverings_.find(id); it != coverings_.end()) return it->second;
         Covering out;
         Material m;
@@ -596,7 +773,8 @@ private:
         std::optional<size_t> picture;
         Tiling t;
         auto& diffuse = m.maps[Material::Diffuse];
-        if (diffuse.texture && mapped) picture = painted(*diffuse.texture, m.diffuse, diffuse.amount, t);
+        if (painting) picture = texture(encodePng(*painting), m.name, t = Tiling{{}, {1, 1}, 0, false, false});
+        else if (diffuse.texture && mapped) picture = painted(*diffuse.texture, m.diffuse, diffuse.amount, t);
         else if (diffuse.texture) warn("the picture on \"" + m.name + "\" has no coordinates");
         double lit = 1 - std::clamp(m.glow, 0.0, 1.0);
         V3 factor = picture ? V3{linear(lit), linear(lit), linear(lit)} : linear(m.diffuse * lit);
@@ -617,8 +795,9 @@ private:
         double n = 4 * std::pow(2, 10 * std::clamp(m.glossiness, 0.0, 1.0));
         double highlight = m.strength * std::max({m.specular.x, m.specular.y, m.specular.z});
         auto& mirror = m.maps[Material::Reflection];
-        if (mirror.texture) warn("the reflections on \"" + m.name + "\" are left out");
-        pbr["metallicFactor"] = 0.0;
+        // A picture that a metal reflects: glTF's metals reflect their surroundings instead.
+        if (mirror.texture) warn("\"" + m.name + "\" does not reflect the picture that it has in MAX");
+        pbr["metallicFactor"] = m.metal && mirror.texture ? std::clamp(mirror.amount, 0.0, 1.0) : 0.0;
         if (highlight > 0.004) {
             double facing = std::clamp(2 * highlight * 8 / (n + 2), 0.005, 0.18), root = std::sqrt(facing);
             pbr["roughnessFactor"] = std::pow(2 / (n + 2), 0.25);
@@ -629,7 +808,18 @@ private:
             j["extensions"]["KHR_materials_specular"]["specularFactor"] = 0.0;
             doc_.useExtension("KHR_materials_specular");
         }
-        if (m.maps[Material::Bump].texture) warn("the bumps on \"" + m.name + "\" are left out");
+        if (auto& bump = m.maps[Material::Bump]; bump.texture) {
+            Tiling own;
+            if (auto map = mapped && !painting ? bumps(*bump.texture, bump.amount, own) : std::nullopt) {
+                size_t set = 0;
+                while (set < out.coordinates.size() && !out.coordinates[set].same(own)) ++set;
+                if (set == out.coordinates.size()) out.coordinates.push_back(own);
+                j["normalTexture"]["index"] = *map;
+                if (set) j["normalTexture"]["texCoord"] = set;
+            } else {
+                warn("the bumps on \"" + m.name + "\" are left out");
+            }
+        }
         Json& original = j["extras"]["studioMax"];
         original["highlight"] = highlight;
         original["shininess"] = n / 256;
