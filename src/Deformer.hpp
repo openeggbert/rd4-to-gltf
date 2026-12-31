@@ -16,12 +16,17 @@ bool deform(Mesh& mesh, const Chunk* defo);
 struct Piece {
     Mesh mesh;                 // around its own centre
     V3 centre, velocity, axis;
-    double turn = 0;           // the angle at the end, in radians
-    V3 positionAt(double progress, double fall) const { return centre + velocity * progress + V3{0, 0, -fall * progress * progress}; }
+    double turn = 0;           // in radians for the whole time
+    double start = 0;          // when it comes loose, 0..1
 };
 struct Explosion {
     std::vector<Piece> pieces;
-    double fall = 0;           // by gravity until the end
+    double fall = 0;           // by gravity over the whole time
+    double damping = 0;        // of the speed
+
+    // How far a piece's flight has come, and where that leaves it.
+    double flown(const Piece& p, double progress) const { return std::max(0.0, progress - p.start); }
+    V3 position(const Piece& p, double progress) const;
 };
 bool isExplosion(const Chunk* defo);
 Explosion explode(const Mesh& mesh, const Chunk& defo);

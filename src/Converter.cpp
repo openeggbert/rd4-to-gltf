@@ -626,9 +626,9 @@ private:
             const Piece& p = e->pieces[i];
             auto pose = [e, i, progress](double t) {
                 const Piece& q = e->pieces[i];
-                double f = progress(t), half = q.turn * f / 2;
+                double half = q.turn * e->flown(q, progress(t)) / 2;
                 Pose r;
-                r.translation = q.positionAt(f, e->fall);
+                r.translation = e->position(q, progress(t));
                 r.rotation = {std::cos(half), q.axis.x * std::sin(half), q.axis.y * std::sin(half), q.axis.z * std::sin(half)};
                 return r;
             };

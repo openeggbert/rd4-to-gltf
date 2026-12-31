@@ -68,6 +68,11 @@ bool deform(Mesh& m, const Chunk* defo) {
 
 bool isExplosion(const Chunk* defo) { return defo && defo->chunk("nexp"); }
 
+V3 Explosion::position(const Piece& p, double progress) const {
+    double t = flown(p, progress), way = damping > 1e-6 ? (1 - std::exp(-damping * t)) / damping : t;
+    return p.centre + p.velocity * way + V3{0, 0, -fall * t * t};
+}
+
 Explosion explode(const Mesh& m, const Chunk& defo) {
     const Chunk& e = *defo.chunk("nexp");
     Box b = box(e, m);
@@ -90,7 +95,11 @@ Explosion explode(const Mesh& m, const Chunk& defo) {
         cells[key].push_back(t);
     }
     Explosion out;
-    out.fall = e.number("grav", 0) * diagonal / 2;
+    // How strongly the settings act was fitted to the one explosion among the original scenes.
+    out.fall = e.number("grav", 0) * diagonal * 4.5;
+    out.damping = e.number("damp", 0) * 35;
+    double stagger = e.number("stmr", 0);
+    bool down = e.integer("topd", 0) == 1;
     int seed = 1;
     for (auto& [key, triangles] : cells) {
         Piece p;
@@ -111,9 +120,11 @@ Explosion explode(const Mesh& m, const Chunk& defo) {
         p.centre = p.centre * (1.0 / double(p.mesh.vertices.size()));
         for (auto& v : p.mesh.vertices) v.position = v.position - p.centre;
         auto between = [&](V2 range) { return range.x + (range.y - range.x) * random(seed++); };
-        p.velocity = normalized(p.centre - centre, {0, 0, 1}) * (between(momentum) * diagonal);
+        p.velocity = normalized(p.centre - centre, {0, 0, 1}) * (between(momentum) * diagonal * 3);
         p.axis = normalized(V3{random(seed++) - 0.5, random(seed++) - 0.5, random(seed++) - 0.5});
         p.turn = between(spin) * 2 * kPi;
+        double depth = (b.high.z - p.centre.z) / std::max(size.z, 1e-9);
+        p.start = stagger * (down ? 0.11 + 0.33 * depth : 0.44 * random(seed++));
         out.pieces.push_back(std::move(p));
     }
     return out;
