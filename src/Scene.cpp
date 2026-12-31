@@ -251,7 +251,7 @@ M3 Object::rotationAt(double t) const {
     for (const Spin& s : spins) {
         double at = std::max(t, s.start);
         if (s.end > s.start) at = std::min(at, s.end);
-        r = r * M3::axisRotation(s.axis, 2 * kPi * s.turnsPerSecond * (at - s.start) / kTicksPerSecond);
+        r = r * M3::axisRotation(s.axis, -2 * kPi * s.turnsPerSecond * (at - s.start) / kTicksPerSecond);
     }
     return r;
 }
