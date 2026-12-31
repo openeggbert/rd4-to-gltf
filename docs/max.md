@@ -53,6 +53,26 @@ Highlights follow `4 · 2^(10 · glossiness)` as the exponent, for Blinn and *(f
 The ambient light is multiplied by a colour of the material's own, which glTF does not have; it is in
 `extras.studioMax.ambient`.
 
+## Metals
+
+Measured on the pictures of `init`, `win` and `create`; *(fitted)* throughout:
+
+    colour = (1 - strength)·(ambient + diffuse) + amount·picture(R) + highlight
+
+R is the view that the surface throws back. The picture lies around the scene as a sphere:
+u = atan2(R.y, R.x)/2π + 3/4, v = asin(R.z)/π + 1/2. The exponent of a metal's highlight is a 25th of
+the one that the same glossiness gives other surfaces.
+
+The converter writes the picture as emission with texture coordinates of its own, taken from the
+place of the scene's camera (among several the one with "rend" in its name). Triangles are divided
+where the picture would bend by more than 0.006 of its size.
+
+## Texture coordinates
+
+*UVW Map* has 8 parameters in the first release: the kind, three tilings, three flips, the caps. Its
+box is 2 units wide and only the scale of its frame differs. Later there are 13 or 15: number 9 is the
+length (y), 10 the width (x), 11 the height, 12 the axis.
+
 ## How close it is
 
 | Compared | Result |
@@ -65,7 +85,11 @@ The ambient light is multiplied by a colour of the material's own, which glTF do
 * The bumps of the *Noise* modifier and the spots of the *Noise* map have the right size and strength
   but are at other places: MAX's table of random numbers is not in the file.
 * *MeshSmooth* is one step of Loop's subdivision instead of MAX's own scheme *(fitted)*.
-* Pictures that metals reflect are left out; glTF's metals reflect the surroundings in the viewer.
+* Pictures that surfaces reflect are painted on as the scene's camera sees them, see below. From
+  elsewhere and while something moves they stay where they are.
+* Pictures of MAX's own library (`SUNSET90.JPG`, `CHRMWARP.JPG`, `REFMAP.GIF`, `SKY.JPG`,
+  `OAKQRTRT.TGA`, …) are not in the archive. Without them a metal gets a `metallicFactor` instead and
+  reflects the surroundings in the viewer. `SUNSET.jpg` and `Bevelrfl.jpg` were not found.
 * Edits of the modifier *Edit Mesh*, *Mix* maps, and the bumps of objects without texture coordinates
   are left out. Flares, glows and volume lights are no part of the geometry and are left out as well.
 * What bits 800 and 1000 of a node's flags mean is not known; nothing is taken for hidden.

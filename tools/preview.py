@@ -334,9 +334,10 @@ def render(g, size, time=0.0, camera=None, samples=3, lit=True, shadows=True, of
         def coordinates(texture):
             name = 'TEXCOORD_%d' % (texture or {}).get('texCoord', 0)
             return np.ascontiguousarray(g.accessor(p['attributes'][name])) if name in p['attributes'] else None
-        uv, bump = coordinates(None), coordinates(g.json['materials'][p['material']].get('normalTexture'))
+        m = g.json['materials'][p['material']]
+        uv, bump, glow = coordinates(None), coordinates(m.get('normalTexture')), coordinates(m.get('emissiveTexture'))
         LIB.draw(canvas, pointer(screen), pointer(eye), pointer(np.ascontiguousarray(normals, np.float32)), pointer(uv) if uv is not None else None,
-                 pointer(bump) if bump is not None else None, pointer(index), index.size // 3, ctypes.byref(materials[p['material']]), ctypes.byref(lighting))
+                 pointer(bump) if bump is not None else None, pointer(glow) if glow is not None else None, pointer(index), index.size // 3, ctypes.byref(materials[p['material']]), ctypes.byref(lighting))
     out = np.empty((h, w, 4), np.float32)
     LIB.resolve(canvas, pointer(out))
     out = out.reshape(size[1], samples, size[0], samples, 4).mean((1, 3))

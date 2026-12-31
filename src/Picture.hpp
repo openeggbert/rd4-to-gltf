@@ -1,4 +1,4 @@
-// Picture files that scenes refer to: TIFF, BMP and TGA.
+// Picture files that scenes refer to: TIFF, BMP, TGA, GIF and baseline JPEG.
 #pragma once
 
 #include <string>

@@ -2,11 +2,15 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
 #include <set>
 
 #include "Gltf.hpp"
 #include "MaxConverter.hpp"
 #include "MaxGeometry.hpp"
+#include "Picture.hpp"
 
 using namespace rd4;
 using namespace rd4::max;
@@ -301,11 +305,116 @@ void materials() {
     CHECK(r.says("\"Red glass\"") && r.says("\"BLEND\"") && r.says("\"highlight\":0.5") && r.says("\"shininess\":0.25"));
 }
 
+// A picture whose left half is (200, 40, 20) and whose right half is (20, 60, 220), 16 by 16, and one
+// of three by two pixels: red, green, blue / (9, 8, 7), red, green.
+const char* kJpeg =
+    "ffd8ffe000104a46494600010100000100010000ffdb0043000302020302020303030304030304050805050404050a070706080c0a0c0c0b0a0b0b0d0e12100d0e110e0b0b10"
+    "16101113141515150c0f171816141812141514ffdb00430103040405040509050509140d0b0d1414141414141414141414141414141414141414141414141414141414141414"
+    "141414141414141414141414141414141414ffc00011080010001003012200021101031101ffc4001500010100000000000000000000000000000607ffc40014100100000000"
+    "000000000000000000000000ffc40014010100000000000000000000000000000007ffc40018110002030000000000000000000000000000074583c3ffda000c030100021103"
+    "11003f0087851a8510d1f2556820ba23edccffd9";
+const char* kGif =
+    "47494638376103000200810000ff000000ff000000ff0908072c00000000030002000008080001041030406040003b";
+Data fromHex(const std::string& s) {
+    Data d;
+    for (size_t i = 0; i + 1 < s.size(); i += 2) d.push_back(uint8_t(std::stoi(s.substr(i, 2), nullptr, 16)));
+    return d;
+}
+
+void pictures() {
+    Image jpeg = readPicture(fromHex(kJpeg)), gif = readPicture(fromHex(kGif));
+    auto is = [](const Image& p, int x, int y, std::array<int, 3> c, int off) {
+        for (int i = 0; i < 3; ++i)
+            if (std::abs(p.at(x, y)[i] - c[size_t(i)]) > off) return false;
+        return true;
+    };
+    CHECK(jpeg.width == 16 && jpeg.height == 16 && gif.width == 3 && gif.height == 2);
+    CHECK(is(jpeg, 0, 0, {200, 40, 20}, 6) && is(jpeg, 3, 15, {200, 40, 20}, 6) && is(jpeg, 15, 7, {20, 60, 220}, 6));
+    CHECK(is(gif, 0, 0, {255, 0, 0}, 0) && is(gif, 1, 0, {0, 255, 0}, 0) && is(gif, 2, 0, {0, 0, 255}, 0));
+    CHECK(is(gif, 0, 1, {9, 8, 7}, 0) && is(gif, 1, 1, {255, 0, 0}, 0) && is(gif, 2, 1, {0, 255, 0}, 0));
+    // Files that end too early are refused or read as far as they go, but nothing more happens.
+    for (const char* whole : {kJpeg, kGif}) {
+        Data file = fromHex(whole);
+        for (size_t n = 0; n < file.size(); n += 7) {
+            try {
+                readPicture(Data(file.begin(), file.begin() + long(n)));
+            } catch (const std::exception&) {
+            }
+        }
+    }
+    CHECK(true);
+}
+
+void coordinates() {
+    // A plane mapping, 40 long (y) and 20 wide (x), with 2 by 3 tiles, on a box of 10 by 10 by 1.
+    Writer w;
+    Data place = chunk(0x2510, pack(1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0u)) + chunk(0x2511, pack(-5.f, -5.f, 0.f, 5.f, 5.f, 1.f));
+    auto spans = [&](std::initializer_list<Writer::Value> values) {
+        int map = w.add({0xf72b1, 0, kModifier}, Writer::references({-1, w.block(values)}));
+        Body b = evaluate(w, w.add({}, Writer::references({map, w.box(10, 10, 1)}) + group(0x2500, place), true));
+        V3 low{1e9, 1e9, 1e9}, high = low * -1;
+        for (auto& f : b.faces)
+            for (V3 m : f.map)
+                for (int i = 0; i < 3; ++i) low[i] = std::min(low[i], m[i]), high[i] = std::max(high[i], m[i]);
+        return b.mapped ? high - low : V3{};
+    };
+    V3 sized = spans({0, 2.0, 3.0, 1.0, 0, 0, 0, 0, 0, 40.0, 20.0, 1.0, 2});
+    CHECK(close(sized.x, 2 * 10 / 20.0) && close(sized.y, 3 * 10 / 40.0));
+    // The first release has no size: the box goes from -1 to 1, as those have it that were loaded later.
+    V3 old = spans({0, 2.0, 3.0, 1.0, 0, 0, 0, 0});
+    CHECK(close(old.x, 2 * 10 / 2.0) && close(old.y, 3 * 10 / 2.0));
+}
+
+void reflections() {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / ("max-reflections-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+    Data picture = fromHex(kJpeg);
+    std::ofstream(dir / "sky.jpg", std::ios::binary).write(reinterpret_cast<const char*>(picture.data()), long(picture.size()));
+    auto metal = [](Writer& w, const std::string& file) {
+        int look = w.block({V3{0.5, 0.5, 0.5}, V3{0.8, 0.8, 0.8}, V3{1, 1, 1}, 0.6, 1.0, 0.0, 1.0});
+        int bitmap = w.add({0x240, 0, kTexture}, group(0x5010, chunk(0x1230, text("C:\\maps\\" + file))));
+        // Two slots a map; the reflection is the tenth.
+        int maps = w.add({0x1200, 0, 0x1080}, Writer::references({-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, bitmap}) +
+                                                  chunk(0x5003, pack(~0u)) + chunk(0x5109, pack(0.5f)));
+        return w.add({2, 0, kMaterial}, Writer::references({look, maps}) + chunk(0x5004, pack(uint32_t(2))) + group(0x4000, chunk(0x4001, text("Chrome"))));
+    };
+    auto go = [&](const Writer& w, bool glow) {
+        Result r;
+        max::Scene scene(w.file());
+        ConvertOptions options;
+        options.textureDirectories.push_back(dir.string());
+        options.ambientGlow = glow;
+        r.report = convertMax(scene, ".", options, r.document);
+        return r;
+    };
+    Writer w;
+    int chrome = metal(w, "sky.jpg"), box = w.box(1, 1, 1);
+    w.node("One", box, {}, chrome), w.node("Two", box, {5, 0, 0}, chrome);
+    w.node("Camera", w.add({0x1020, 0, kCamera}, Writer::references({w.block({0.8})})), {2, 0, 4});
+    for (bool glow : {false, true}) {
+        Result r = go(w, glow);
+        CHECK(r.says("\"emissiveTexture\"") && r.says("\"TEXCOORD_0\"") && r.says("sky reflected"));
+        CHECK(r.says("\"metallicFactor\":0") && r.report.warnings.empty());
+        // Each shows its own part of the picture.
+        CHECK(r.document.root["meshes"].size() == 2);
+        // Flat sides show little of the picture, but it bends: the sides are divided.
+        CHECK(r.report.triangles > 24);
+    }
+    // Without the picture the metal reflects its surroundings, and the converter says so.
+    Writer missing;
+    missing.node("One", missing.box(1, 1, 1), {}, metal(missing, "lost.jpg"));
+    Result r = go(missing, false);
+    CHECK(!r.says("\"emissiveTexture\"") && r.says("\"metallicFactor\":0.5") && !r.report.warnings.empty());
+    fs::remove_all(dir);
+}
+
 }  // namespace
 
 int main() {
     const std::pair<const char*, void (*)()> tests[] = {{"files", files}, {"primitives", primitives}, {"booleans", booleans}, {"shapes", shapes},
-                                                        {"surfaces", surfaces}, {"movement", movement}, {"materials", materials}};
+                                                        {"surfaces", surfaces}, {"movement", movement}, {"materials", materials}, {"pictures", pictures},
+                                                        {"coordinates", coordinates}, {"reflections", reflections}};
     for (auto& [name, test] : tests) {
         try {
             test();

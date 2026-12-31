@@ -66,10 +66,13 @@ files have no lights and cameras of their own that would be converted.
 
 ## Things to know
 
-* **Pictures of MAX scenes** are files of their own (TIFF, BMP, TGA, JPEG, PNG). They are searched
+* **Pictures of MAX scenes** are files of their own (TIFF, BMP, TGA, JPEG, GIF, PNG). They are searched
   beside the scene and one directory up; others can be given with `--texture-dir` or
   `--texture NAME=FILE`. A file of the same name in another format takes the place of a missing one,
-  with a warning.
+  with a warning. Many scenes use pictures of MAX's own library (its `Maps` directory); mind their
+  licence before you publish files that contain them.
+* **Reflections in MAX scenes.** glTF has no counterpart for a picture that a surface reflects. It is
+  painted on as seen from the scene's camera, and right from there only.
 * **Fonts.** Ray Dream's scenes name their fonts but do not contain them. The system's fonts are searched;
   others can be given with `--font "Arial Black=/path/ariblk.ttf"` or `--font-dir`. A missing
   font is replaced, with a warning, and the text then has other proportions.

@@ -286,6 +286,8 @@ private:
         std::string id = std::to_string(n.geometry - scene_.file.objects().data()) + '/' + (n.material ? std::to_string(n.material - scene_.file.objects().data()) : "");
         for (int i = 0; i < 4; ++i)
             for (int k = 0; k < 3; ++k) id += ',' + std::to_string(i < 3 ? n.offset.linear.m[i][k] : n.offset.translation[k]);
+        // What an object reflects depends on where it stands.
+        if (reflects(n.material)) id += "|at " + std::to_string(&n - scene_.nodes.data());
         if (auto it = meshes_.find(id); it != meshes_.end()) {
             morphs = morphTimes_[id];
             return it->second;
@@ -311,6 +313,11 @@ private:
 
         Json primitives = Json::array();
         for (auto& [part, indices] : s.indices) {
+            Covering cover = covering(n.material, part, b.mapped, closed, painting ? &*painting : nullptr, n.name);
+            if (cover.mirror && targets.empty()) {
+                primitives.push(mirroring(n, b, s, indices, cover));
+                continue;
+            }
             std::vector<int64_t> index(s.vertices.size(), -1);
             std::vector<uint32_t> order, own;
             for (uint32_t v : indices) {
@@ -329,7 +336,6 @@ private:
             Json& attributes = primitive["attributes"];
             attributes["POSITION"] = put([&](auto& v) { return b.points[v.point]; }, true);
             attributes["NORMAL"] = put([&](auto& v) { return normal[v.normal]; }, false);
-            Covering cover = covering(n.material, part, b.mapped, closed, painting ? &*painting : nullptr, n.name);
             for (size_t set = 0; set < cover.coordinates.size(); ++set) {
                 std::vector<float> uv;
                 for (uint32_t v : order) {
@@ -337,6 +343,15 @@ private:
                     uv.push_back(float(q.x)), uv.push_back(float(1 - q.y));
                 }
                 attributes["TEXCOORD_" + std::to_string(set)] = doc_.addFloats(std::move(uv), 2, true, false);
+            }
+            if (cover.mirror) {
+                auto place = mirrorPlaces(n);
+                std::vector<float> uv;
+                for (uint32_t v : order) {
+                    V2 q = place(b.points[s.vertices[v].point], normal[s.vertices[v].normal]);
+                    uv.push_back(float(q.x)), uv.push_back(float(1 - q.y));
+                }
+                attributes["TEXCOORD_" + std::to_string(cover.coordinates.size())] = doc_.addFloats(std::move(uv), 2, true, false);
             }
             primitive["indices"] = doc_.addIndices(own, order.size());
             primitive["material"] = cover.material;
@@ -436,6 +451,7 @@ private:
     struct Covering {
         size_t material = 0;
         std::vector<Tiling> coordinates;
+        bool mirror = false;              // one more: of the picture that it reflects
     };
 
     Tiling tiling(const Object& map) const {
@@ -486,7 +502,7 @@ private:
         if (auto it = pictures_.find(lower(name)); it != pictures_.end()) return it->second;
         // Another format, or a name that only goes on.
         std::string stem = lower(fs::path(name).stem().string());
-        for (const char* other : {".tif", ".png", ".jpg", ".bmp", ".tga", ".jpeg"})
+        for (const char* other : {".tif", ".png", ".jpg", ".bmp", ".tga", ".jpeg", ".gif"})
             if (auto it = pictures_.find(stem + other); it != pictures_.end()) {
                 warn("the picture \"" + name + "\" is missing, \"" + fs::path(it->second).filename().string() + "\" takes its place");
                 return it->second;
@@ -519,6 +535,208 @@ private:
             it->second = doc_.root["textures"].push(std::move(j));
         }
         return it->second;
+    }
+
+    // ---- reflected pictures ---------------------------------------------------------------------
+
+    // glTF has no pictures that are reflected. They are painted on, as the scene's camera sees them.
+    std::optional<V3> eye() {
+        if (!eyeKnown_) {
+            eyeKnown_ = true;
+            const Node* chosen = nullptr;
+            for (auto& n : scene_.nodes) {
+                const Object* o = n.geometry;
+                for (int i = 0; o && o->derived && i < 50; ++i) o = o->references.empty() ? nullptr : scene_.file.object(o->references.rbegin()->second);
+                if (!o || o->id.super != max::kCamera) continue;
+                // Among several the one that is named for it: "render", "rendu".
+                if (!chosen || (lower(n.name).find("rend") != std::string::npos && lower(chosen->name).find("rend") == std::string::npos)) chosen = &n;
+            }
+            if (chosen) eye_ = scene_.world(*chosen, rest_).translation;
+        }
+        return eye_;
+    }
+
+    // Where a reflecting point of a node meets the picture that MAX wraps around the scene as a
+    // sphere: its middle lies towards -y, its top is up.
+    std::function<V2(V3, V3)> mirrorPlaces(const Node& n) {
+        Affine w = scene_.world(n, rest_);
+        const M3& m = w.linear;
+        V3 a{m.m[0][0], m.m[1][0], m.m[2][0]}, b{m.m[0][1], m.m[1][1], m.m[2][1]}, c{m.m[0][2], m.m[1][2], m.m[2][2]};
+        M3 turn = M3::columns(cross(b, c), cross(c, a), cross(a, b));
+        auto from = eye();
+        return [w, turn, from](V3 point, V3 normal) {
+            V3 view = normalized(from ? w * point - *from : V3{0, 1, -0.3}), across = normalized(turn * normal);
+            V3 r = view - across * (2 * dot(view, across));
+            return V2{std::atan2(r.x, -r.y) / (2 * kPi) + 0.5, std::asin(std::clamp(r.z, -1.0, 1.0)) / kPi + 0.5};
+        };
+    }
+
+    // The part of a body that reflects a picture. Its triangles are divided until the picture lies
+    // on them as it should.
+    Json mirroring(const Node& n, const Body& b, const Surface& s, const std::vector<uint32_t>& indices, const Covering& cover) {
+        struct Vertex {
+            V3 point, normal, map;
+            V2 at;
+        };
+        auto place = mirrorPlaces(n);
+        std::vector<Vertex> vertices;
+        std::vector<uint32_t> index;
+        std::map<uint32_t, uint32_t> known;
+        for (uint32_t v : indices) {
+            auto [it, fresh] = known.emplace(v, uint32_t(vertices.size()));
+            if (fresh) {
+                V3 p = b.points[s.vertices[v].point], across = s.normals.normals[s.vertices[v].normal];
+                vertices.push_back({p, across, s.vertices[v].map, place(p, across)});
+            }
+            index.push_back(it->second);
+        }
+        auto near = [](double u, double other) { return u - std::round(u - other); };         // around the seam
+        for (int pass = 0; pass < 5; ++pass) {
+            std::map<std::pair<uint32_t, uint32_t>, int64_t> halves;
+            auto half = [&](uint32_t i, uint32_t j) -> int64_t {
+                auto [it, fresh] = halves.emplace(std::minmax(i, j), -1);
+                if (!fresh) return it->second;
+                Vertex p = vertices[i], q = vertices[j], m{(p.point + q.point) * 0.5, normalized(p.normal + q.normal, p.normal), (p.map + q.map) * 0.5, {}};
+                m.at = place(m.point, m.normal);
+                // Towards the poles of the picture a turn means less.
+                double across = (near(m.at.x, p.at.x) - p.at.x - (near(q.at.x, p.at.x) - p.at.x) / 2) * std::cos((m.at.y - 0.5) * kPi);
+                double up = m.at.y - (p.at.y + q.at.y) / 2;
+                if (std::hypot(across, up) > 0.006) it->second = int64_t(vertices.size()), vertices.push_back(m);
+                return it->second;
+            };
+            std::vector<uint32_t> next;
+            for (size_t t = 0; t < index.size(); t += 3) {
+                uint32_t v[3] = {index[t], index[t + 1], index[t + 2]};
+                int64_t h[3] = {half(v[0], v[1]), half(v[1], v[2]), half(v[2], v[0])};
+                int cuts = (h[0] >= 0) + (h[1] >= 0) + (h[2] >= 0);
+                auto add = [&](int64_t i, int64_t j, int64_t k) { next.insert(next.end(), {uint32_t(i), uint32_t(j), uint32_t(k)}); };
+                if (cuts == 3) add(v[0], h[0], h[2]), add(h[0], v[1], h[1]), add(h[2], h[1], v[2]), add(h[0], h[1], h[2]);
+                else if (cuts == 0) add(v[0], v[1], v[2]);
+                else {
+                    int k = 0;                              // begin with the cut side, after the whole one if there is one
+                    while (!(h[k] >= 0 && (cuts == 1 || h[(k + 2) % 3] < 0))) ++k;
+                    uint32_t a = v[k], c = v[(k + 1) % 3], d = v[(k + 2) % 3];
+                    add(a, h[k], d);
+                    if (cuts == 1) add(h[k], c, d);
+                    else add(h[k], h[(k + 1) % 3], d), add(h[k], c, h[(k + 1) % 3]);
+                }
+            }
+            bool done = next.size() == index.size();
+            index = std::move(next);
+            if (done) break;
+        }
+        // Triangles across the seam of the picture go on beyond its edge.
+        std::map<std::pair<uint32_t, long>, uint32_t> made;
+        std::vector<std::pair<uint32_t, long>> order;
+        std::vector<uint32_t> own;
+        for (size_t t = 0; t < index.size(); t += 3)
+            for (size_t k = 0; k < 3; ++k) {
+                long turn = -std::lround(vertices[index[t + k]].at.x - vertices[index[t]].at.x);
+                auto [it, fresh] = made.emplace(std::pair(index[t + k], turn), uint32_t(order.size()));
+                if (fresh) order.push_back({index[t + k], turn});
+                own.push_back(it->second);
+            }
+        std::vector<float> points, normals, at;
+        for (auto& [v, turn] : order) {
+            const Vertex& x = vertices[v];
+            points.insert(points.end(), {float(x.point.x), float(x.point.y), float(x.point.z)});
+            normals.insert(normals.end(), {float(x.normal.x), float(x.normal.y), float(x.normal.z)});
+            at.push_back(float(x.at.x + double(turn))), at.push_back(float(1 - x.at.y));
+        }
+        Json primitive = Json::object();
+        Json& attributes = primitive["attributes"];
+        attributes["POSITION"] = doc_.addFloats(std::move(points), 3, true, true);
+        attributes["NORMAL"] = doc_.addFloats(std::move(normals), 3, true, false);
+        for (size_t set = 0; set < cover.coordinates.size(); ++set) {
+            std::vector<float> uv;
+            for (auto& [v, turn] : order) {
+                V2 q = cover.coordinates[set].apply(vertices[v].map);
+                uv.push_back(float(q.x)), uv.push_back(float(1 - q.y));
+            }
+            attributes["TEXCOORD_" + std::to_string(set)] = doc_.addFloats(std::move(uv), 2, true, false);
+        }
+        attributes["TEXCOORD_" + std::to_string(cover.coordinates.size())] = doc_.addFloats(std::move(at), 2, true, false);
+        primitive["indices"] = doc_.addIndices(own, order.size());
+        primitive["material"] = cover.material;
+        report_.triangles += own.size() / 3;
+        return primitive;
+    }
+
+    // The file that a material reflects; empty when there is none or it cannot be read.
+    std::string mirrorFile(const Material& m) {
+        auto* map = m.maps[Material::Reflection].texture;
+        if (!map || map->id.a != kBitmap) return "";
+        std::vector<std::string> names;
+        pictureNames(scene_.file, *map, names);
+        std::string path = names.empty() ? "" : findPicture(names[0]);
+        return path.empty() || isPng(load(path)) ? "" : path;
+    }
+    bool reflects(const Object* material) {
+        if (!material) return false;
+        if (material->id.a == 0x200 && material->id.super == max::kMaterial) {
+            for (auto& [slot, r] : material->references)
+                if (auto* o = scene_.file.object(r); o && o->id.super == max::kMaterial && reflects(o)) return true;
+            return false;
+        }
+        return material->id.super == max::kMaterial && !mirrorFile(max::readMaterial(scene_, *material, rest_)).empty();
+    }
+
+    // The reflected picture, blurred as MAX does. Where the surface shines besides, both together, and
+    // the amount becomes 1.
+    std::optional<size_t> mirrorTexture(const Material& m, double& amount, V3 besides) {
+        std::string path = mirrorFile(m);
+        const Object& map = *m.maps[Material::Reflection].texture;
+        const Object* uv = scene_.file.reference(map, 0);
+        max::Parameters p(scene_.controls, uv ? scene_.file.reference(*uv, 0) : nullptr);
+        double blur = std::clamp(p.number(12, rest_), 0.0, 0.5);
+        Tiling t;
+        t.wrapV = false;
+        std::string name = fs::path(path).stem().string() + " reflected";
+        try {
+            auto file = load(path);
+            bool whole = length(besides) < 0.002;
+            if (whole && blur < 0.002 && isJpeg(file)) return texture(file, name, t);
+            double strength = whole ? 1 : std::exchange(amount, 1);
+            Image in = readPicture(file);
+            int w = in.width, h = in.height, step = std::max(1, int(blur * std::min(w, h) / 2.5));
+            Image out(std::max(4, w / step), std::max(4, h / step), 3);
+            // A bell over the picture, which goes on at its sides.
+            std::vector<double> half(size_t(out.width) * size_t(h) * 3);
+            auto weights = [](double sigma) {
+                std::vector<double> v;
+                for (int i = 0; i <= int(3 * sigma); ++i) v.push_back(sigma > 0 ? std::exp(-i * i / (2 * sigma * sigma)) : 1);
+                return v;
+            };
+            auto across = weights(blur * w), down = weights(blur * h);
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < out.width; ++x) {
+                    int middle = int((x + 0.5) * w / out.width);
+                    double sum[3] = {}, all = 0;
+                    for (int i = 1 - int(across.size()); i < int(across.size()); ++i) {
+                        const uint8_t* q = in.at(((middle + i) % w + w) % w, y);
+                        double k = across[size_t(std::abs(i))];
+                        for (int c = 0; c < 3; ++c) sum[c] += k * q[c];
+                        all += k;
+                    }
+                    for (int c = 0; c < 3; ++c) half[(size_t(y) * size_t(out.width) + size_t(x)) * 3 + size_t(c)] = sum[c] / all;
+                }
+            for (int y = 0; y < out.height; ++y)
+                for (int x = 0; x < out.width; ++x) {
+                    int middle = int((y + 0.5) * h / out.height);
+                    double sum[3] = {}, all = 0;
+                    for (int i = 1 - int(down.size()); i < int(down.size()); ++i) {
+                        double k = down[size_t(std::abs(i))];
+                        const double* q = &half[(size_t(std::clamp(middle + i, 0, h - 1)) * size_t(out.width) + size_t(x)) * 3];
+                        for (int c = 0; c < 3; ++c) sum[c] += k * q[c];
+                        all += k;
+                    }
+                    for (int c = 0; c < 3; ++c) out.at(x, y)[c] = uint8_t(std::lround(std::clamp(sum[c] / all * strength + besides[c] * 255, 0.0, 255.0)));
+                }
+            return texture(encodePng(out), name, t);
+        } catch (const std::exception& e) {
+            warn("the picture \"" + fs::path(path).filename().string() + "\" was left out: " + e.what());
+            return std::nullopt;
+        }
     }
 
     // ---- patterns -----------------------------------------------------------------------------
@@ -755,6 +973,10 @@ private:
         else if (diffuse.texture && mapped) picture = painted(*diffuse.texture, m.diffuse, diffuse.amount, t);
         else if (diffuse.texture) warn("the picture on \"" + m.name + "\" has no coordinates");
         double lit = 1 - std::clamp(m.glow, 0.0, 1.0);
+        auto& mirror = m.maps[Material::Reflection];
+        out.mirror = !mirrorFile(m).empty();
+        // MAX's metals scatter only the light that they do not reflect.
+        if (out.mirror && m.metal) lit *= 1 - std::clamp(m.strength, 0.0, 1.0);
         V3 factor = picture ? V3{linear(lit), linear(lit), linear(lit)} : linear(m.diffuse * lit);
         if (picture) {
             pbr["baseColorTexture"]["index"] = *picture;
@@ -774,6 +996,7 @@ private:
                 for (int k = 0; k < 3; ++k)
                     glow[k] += lit * scene_.ambient[k] * (!picture ? m.ambient[k] : m.diffuse[k] > 0.01 ? m.ambient[k] / m.diffuse[k] : whole);
         }
+        V3 shine = glow;
         glow = linear(glow);
         if (length(glow) > 1e-6) {
             j["emissiveFactor"] = V3{std::min(glow.x, 1.0), std::min(glow.y, 1.0), std::min(glow.z, 1.0)};
@@ -781,11 +1004,23 @@ private:
         }
         // The highlight is a power of the cosine between the normal and the half vector.
         double n = 4 * std::pow(2, 10 * std::clamp(m.glossiness, 0.0, 1.0));
+        if (m.metal) n = std::max(n / 25, 1.0);       // measured on the pictures: metals shine much wider
         double highlight = m.strength * std::max({m.specular.x, m.specular.y, m.specular.z});
-        auto& mirror = m.maps[Material::Reflection];
-        // A picture that a metal reflects: glTF's metals reflect their surroundings instead.
-        if (mirror.texture) warn("\"" + m.name + "\" does not reflect the picture that it has in MAX");
-        pbr["metallicFactor"] = m.metal && mirror.texture ? std::clamp(mirror.amount, 0.0, 1.0) : 0.0;
+        if (out.mirror) {
+            double amount = std::clamp(mirror.amount, 0.0, 1.0);
+            V3 besides = picture && !m.glowColour ? V3{} : shine;
+            if (auto shown = mirrorTexture(m, amount, besides)) {
+                j["emissiveTexture"] = Json::object();
+                j["emissiveTexture"]["index"] = *shown;
+                j["emissiveFactor"] = V3{linear(amount), linear(amount), linear(amount)};
+            } else {
+                out.mirror = false;
+            }
+        } else if (mirror.texture) {
+            // glTF's metals reflect their surroundings instead.
+            warn("\"" + m.name + "\" does not reflect the picture that it has in MAX");
+        }
+        pbr["metallicFactor"] = m.metal && mirror.texture && !out.mirror ? std::clamp(mirror.amount, 0.0, 1.0) : 0.0;
         if (highlight > 0.004) {
             double facing = std::clamp(2 * highlight * 8 / (n + 2), 0.005, 0.18), root = std::sqrt(facing);
             pbr["roughnessFactor"] = std::pow(2 / (n + 2), 0.25);
@@ -808,6 +1043,7 @@ private:
                 warn("the bumps on \"" + m.name + "\" are left out");
             }
         }
+        if (out.mirror && !out.coordinates.empty()) j["emissiveTexture"]["texCoord"] = out.coordinates.size();
         Json& original = j["extras"]["studioMax"];
         original["highlight"] = highlight;
         original["shininess"] = n / 256;
@@ -823,7 +1059,8 @@ private:
     max::Geometry geometry_;
     ConvertReport report_;
     double rest_ = 0;
-    std::optional<V3> centre_;
+    std::optional<V3> centre_, eye_;
+    bool eyeKnown_ = false;
     std::set<std::string> warned_;
     std::map<std::string, size_t> meshes_;
     std::map<std::string, std::vector<double>> morphTimes_;

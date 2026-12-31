@@ -430,10 +430,16 @@ void Geometry::modify(Shaped& s, const Object& m, const Context& context, double
         bend(b, gizmo(m, context, t, true), p.number(0, t) * kPi / 180, p.number(1, t) * kPi / 180, p.integer(2, 2), p.number(4, t),
              p.number(5, t), p.integer(3) != 0, context.low, context.high);
         break;
-    case kUvwMap:
-        mapCoordinates(b, gizmo(m, context, t, false), Mapping(std::clamp(p.integer(0), 0, 5)), {p.number(1, t, 1), p.number(2, t, 1), p.number(3, t, 1)},
+    case kUvwMap: {
+        Affine to = gizmo(m, context, t, false);
+        // Since the second release the box has its length, width and height; before, it is 2 wide and
+        // only its scale differs.
+        auto size = [&](int k) { double v = p.size() > 11 ? std::abs(p.number(k, t, 2)) : 2; return v > 1e-9 ? 1 / v : 1; };
+        to = Affine{M3::columns({size(10), 0, 0}, {0, size(9), 0}, {0, 0, size(11)}), {}} * to;
+        mapCoordinates(b, to, Mapping(std::clamp(p.integer(0), 0, 5)), {p.number(1, t, 1), p.number(2, t, 1), p.number(3, t, 1)},
                        {p.integer(4) != 0, p.integer(5) != 0, p.integer(6) != 0}, p.integer(7) != 0);
         break;
+    }
     case kNoise: {
         double scale = p.number(1, t, 100) != 0 ? 1 / p.number(1, t, 100) : 0, phase = p.number(7, t) / kTicksPerSecond;
         warn_("the bumps of the modifier \"" + m.className + "\" are not at MAX's places");

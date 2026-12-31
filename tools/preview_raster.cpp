@@ -98,7 +98,7 @@ Canvas* canvas(int w, int h) {
 }
 
 // screen: x, y, depth, w a vertex; eye and normals in the camera's space.
-void draw(Canvas* cv, const float* screen, const float* eye, const float* normals, const float* uv, const float* bumpUv,
+void draw(Canvas* cv, const float* screen, const float* eye, const float* normals, const float* uv, const float* bumpUv, const float* glowUv,
           const uint32_t* indices, int count, const Material* m, const Lighting* li) {
     for (int t = 0; t < count; ++t) {
         const uint32_t* id = indices + 3 * size_t(t);
@@ -141,8 +141,8 @@ void draw(Canvas* cv, const float* screen, const float* eye, const float* normal
                     u = c[2 * size_t(id[0])] * f0 + c[2 * size_t(id[1])] * f1 + c[2 * size_t(id[2])] * f2;
                     v = c[2 * size_t(id[0]) + 1] * f0 + c[2 * size_t(id[1]) + 1] * f1 + c[2 * size_t(id[2]) + 1] * f2;
                 };
-                float u = 0, v = 0, bu = 0, bv = 0;
-                place(uv, u, v), place(bumpUv, bu, bv);
+                float u = 0, v = 0, bu = 0, bv = 0, gu = 0, gv = 0;
+                place(uv, u, v), place(bumpUv, bu, bv), place(glowUv, gu, gv);
                 float s[4], colour[3], alpha = m->colour[3], glow[3], rough = m->roughness;
                 for (int k = 0; k < 3; ++k) colour[k] = m->colour[k], glow[k] = m->glow[k];
                 if (m->base.data) {
@@ -151,7 +151,7 @@ void draw(Canvas* cv, const float* screen, const float* eye, const float* normal
                     if (m->base.channels == 4) alpha *= s[3];
                 }
                 if (m->emissive.data) {
-                    sample(m->emissive, u, v, s);
+                    sample(m->emissive, gu, gv, s);
                     for (int k = 0; k < 3; ++k) glow[k] *= s[k];
                 }
                 if (m->rough.data) sample(m->rough, u, v, s), rough *= s[1];
