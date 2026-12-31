@@ -16,6 +16,7 @@ add_library(rd4gltf STATIC
   src/Chunk.cpp
   src/Converter.cpp
   src/Deformer.cpp
+  src/Fog.cpp
   src/FreeForm.cpp
   src/GltfWriter.cpp
   src/Image.cpp

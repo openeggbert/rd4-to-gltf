@@ -9,6 +9,7 @@
 
 #include "Bake.hpp"
 #include "Deformer.hpp"
+#include "Fog.hpp"
 #include "FreeForm.hpp"
 #include "Shader.hpp"
 #include "Text.hpp"
@@ -592,7 +593,40 @@ private:
         bool operator<(const Skin& o) const { return key() < o.key(); }
     };
 
+    size_t fogMesh(const Chunk& master) {
+        auto [it, fresh] = fogs_.emplace(&master, 0);
+        if (!fresh) return it->second;
+        const Chunk* settings = master.path({"prim", "fogg"});
+        Fog f = fog(settings ? *settings : master);
+        warn("the fog \"" + master.string("nm") + "\" became translucent slices");
+        std::vector<int> parts{0};
+        Geometry g = geometry(f.mesh, parts, "", {});
+        std::vector<float> uv;
+        for (uint32_t v : g.vertices) uv.push_back(float(f.mesh.vertices[v].image.x)), uv.push_back(float(1 - f.mesh.vertices[v].image.y));
+        Json m = Json::object();
+        m["name"] = master.string("nm");
+        Json& pbr = m["pbrMetallicRoughness"];
+        pbr["baseColorTexture"]["index"] = texture(f.picture, "fog", false, false);
+        pbr["metallicFactor"] = 0.0, pbr["roughnessFactor"] = 1.0;
+        // It shines by itself, so that the slices look alike and their order does not matter.
+        m["emissiveFactor"] = linear(f.colour);
+        m["alphaMode"] = "BLEND", m["doubleSided"] = true;
+        m["extensions"]["KHR_materials_specular"]["specularFactor"] = 0.0;
+        doc_.useExtension("KHR_materials_specular");
+        Json primitive = Json::object();
+        primitive["attributes"]["POSITION"] = g.position;
+        primitive["attributes"]["NORMAL"] = g.normal;
+        primitive["attributes"]["TEXCOORD_0"] = doc_.addFloats(uv, 2, true, false);
+        primitive["indices"] = g.indices;
+        primitive["material"] = doc_.root["materials"].push(std::move(m));
+        Json mesh = Json::object();
+        mesh["name"] = master.string("nm");
+        mesh["primitives"] = Json::array({primitive});
+        return it->second = doc_.root["meshes"].push(std::move(mesh));
+    }
+
     std::optional<size_t> meshIndex(const Object& o, const Chunk& master, const Chunk* defo, std::vector<double>& morphTimes) {
+        if (master.tag == "fogg") return fogMesh(master);
         auto mesh = masterMesh(master);
         if (!mesh) return std::nullopt;
         if (defo && (defo->chunk("twis") || defo->chunk("wave"))) {
@@ -1019,6 +1053,7 @@ private:
     double from_ = 0, to_ = 0, rest_ = 0;
     std::optional<V3> centre_;
     std::set<std::string> warned_;
+    std::map<const Chunk*, size_t> fogs_;
     std::map<const Chunk*, std::shared_ptr<const Mesh>> meshes_, deformed_;
     std::map<std::pair<const Chunk*, const Chunk*>, Surface> surfaces_;
     std::map<std::string, Geometry> geometries_;
