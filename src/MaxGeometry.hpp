@@ -15,6 +15,8 @@ struct Body {
         uint32_t smoothing = 0;       // faces that share a bit are smoothed over their common edge
         uint16_t material = 0;        // of a multi/sub-object material
         std::array<V3, 3> map{};      // texture coordinates (U, V, W), when "mapped"
+        std::array<V3, 3> normal{};   // of a cut surface: what it had before; zero otherwise
+        bool cut() const { return dot(normal[0], normal[0]) > 0; }
     };
     std::vector<V3> points;
     std::vector<Face> faces;
@@ -67,6 +69,13 @@ private:
     const Scene& scene_;
     std::function<void(const std::string&)> warn_;
 };
+
+// The normals of a body: which one each corner of each face has.
+struct Normals {
+    std::vector<std::array<uint32_t, 3>> of;
+    std::vector<V3> normals;
+};
+Normals smoothNormals(const Body& b);
 
 Affine inverse(const Affine& a);
 double noise(V3 p);                   // about -1..1

@@ -238,56 +238,33 @@ private:
         };
         std::vector<Vertex> vertices;
         std::map<uint16_t, std::vector<uint32_t>> indices;       // by material
-        std::vector<std::array<uint32_t, 3>> faceNormals;        // the normal of each corner of each face
-        size_t normals = 0;
+        max::Normals normals;
     };
 
     static Surface surface(const Body& b) {
         Surface s;
-        // At each point the faces that are linked by common smoothing bits share a normal.
-        std::vector<std::vector<uint32_t>> around(b.points.size());
-        for (uint32_t f = 0; f < b.faces.size(); ++f)
-            for (uint32_t k = 0; k < 3; ++k) around[b.faces[f].v[k]].push_back(f * 3 + k);
-        s.faceNormals.resize(b.faces.size());
-        for (auto& corners : around) {
-            std::vector<std::pair<uint32_t, uint32_t>> groups;   // bits, normal
-            for (uint32_t c : corners) {
-                uint32_t bits = b.faces[c / 3].smoothing, id = uint32_t(s.normals);
-                bool found = false;
-                for (auto& g : groups)
-                    if (g.first & bits) {
-                        if (!found) id = g.second, found = true, g.first |= bits;
-                        else {                                    // the corner links two groups
-                            for (uint32_t d : corners)
-                                if (s.faceNormals[d / 3][d % 3] == g.second && d < c) s.faceNormals[d / 3][d % 3] = id;
-                            for (auto& e : groups)
-                                if (e.second == id) e.first |= g.first;
-                            g.first = 0;
-                        }
-                    }
-                if (!found) groups.push_back({bits, id}), ++s.normals;
-                s.faceNormals[c / 3][c % 3] = id;
-            }
-        }
+        s.normals = max::smoothNormals(b);
         std::map<std::tuple<uint32_t, uint32_t, uint16_t, int64_t, int64_t>, uint32_t> made;
         for (uint32_t f = 0; f < b.faces.size(); ++f)
             for (uint32_t k = 0; k < 3; ++k) {
                 auto& face = b.faces[f];
                 V3 m = b.mapped ? face.map[k] : V3{};
-                auto key = std::tuple(face.v[k], s.faceNormals[f][k], face.material, std::llround(m.x * 1e6), std::llround(m.y * 1e6));
+                uint32_t normal = s.normals.of[f][k];
+                auto key = std::tuple(face.v[k], normal, face.material, std::llround(m.x * 1e6), std::llround(m.y * 1e6));
                 auto [it, fresh] = made.emplace(key, uint32_t(s.vertices.size()));
-                if (fresh) s.vertices.push_back({face.v[k], s.faceNormals[f][k], m});
+                if (fresh) s.vertices.push_back({face.v[k], normal, m});
                 s.indices[face.material].push_back(it->second);
             }
         return s;
     }
 
+    // The normals of the same body in another pose.
     static std::vector<V3> normals(const Body& b, const Surface& s) {
-        std::vector<V3> n(s.normals);
+        std::vector<V3> n(s.normals.normals.size());
         for (size_t f = 0; f < b.faces.size(); ++f) {
-            auto& v = b.faces[f].v;
-            V3 across = cross(b.points[v[1]] - b.points[v[0]], b.points[v[2]] - b.points[v[0]]);
-            for (size_t k = 0; k < 3; ++k) n[s.faceNormals[f][k]] += across;
+            auto& face = b.faces[f];
+            V3 across = cross(b.points[face.v[1]] - b.points[face.v[0]], b.points[face.v[2]] - b.points[face.v[0]]);
+            for (size_t k = 0; k < 3; ++k) n[s.normals.of[f][k]] += face.cut() ? face.normal[k] : across;
         }
         for (V3& v : n) v = normalized(v);
         return n;
@@ -324,7 +301,7 @@ private:
         std::vector<std::pair<std::vector<V3>, std::vector<V3>>> targets;
         if (moves) targets = morphTargets(n, b, s, keys, morphs);
 
-        std::vector<V3> normal = normals(b, s);
+        const std::vector<V3>& normal = s.normals.normals;
         // The body is closed when each edge has a neighbour in the other direction.
         std::set<std::pair<uint32_t, uint32_t>> edges;
         for (auto& f : b.faces)

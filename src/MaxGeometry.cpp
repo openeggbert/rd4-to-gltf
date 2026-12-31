@@ -219,19 +219,81 @@ double Body::signedVolume() const {
 }
 
 void Body::flip() {
-    for (auto& f : faces) std::swap(f.v[1], f.v[2]), std::swap(f.map[1], f.map[2]);
+    for (auto& f : faces) {
+        std::swap(f.v[1], f.v[2]), std::swap(f.map[1], f.map[2]), std::swap(f.normal[1], f.normal[2]);
+        for (V3& n : f.normal) n = -n;
+    }
 }
 
 void Body::append(const Body& other, const Affine& place) {
     uint32_t first = uint32_t(points.size());
     bool mirrored = place.linear.det() < 0;
+    Affine back = rd4::max::inverse(place);
     for (auto& p : other.points) points.push_back(place * p);
     for (auto f : other.faces) {
         for (auto& v : f.v) v += first;
-        if (mirrored) std::swap(f.v[1], f.v[2]), std::swap(f.map[1], f.map[2]);
+        if (f.cut())
+            for (V3& n : f.normal) {
+                V3 turned;
+                for (int i = 0; i < 3; ++i) {
+                    V3 axis;
+                    axis[i] = 1;
+                    turned[i] = dot(back.linear * axis, n);
+                }
+                n = normalized(turned);
+            }
+        if (mirrored) std::swap(f.v[1], f.v[2]), std::swap(f.map[1], f.map[2]), std::swap(f.normal[1], f.normal[2]);
         faces.push_back(f);
     }
     mapped = mapped || other.mapped;
+}
+
+Normals smoothNormals(const Body& b) {
+    Normals s;
+    // At each point the faces that are linked by common smoothing bits share a normal.
+    std::vector<std::vector<uint32_t>> around(b.points.size());
+    for (uint32_t f = 0; f < b.faces.size(); ++f)
+        for (uint32_t k = 0; k < 3; ++k) around[b.faces[f].v[k]].push_back(f * 3 + k);
+    s.of.resize(b.faces.size());
+    for (auto& corners : around) {
+        size_t begin = s.normals.size();
+        std::vector<std::pair<uint32_t, uint32_t>> groups;   // bits, normal
+        std::vector<uint32_t> cut;                            // normals from before a cut
+        for (uint32_t c : corners) {
+            auto& face = b.faces[c / 3];
+            uint32_t id = uint32_t(s.normals.size());
+            if (face.cut()) {
+                V3 own = face.normal[c % 3];
+                auto it = std::find_if(cut.begin(), cut.end(), [&](uint32_t i) { return dot(s.normals[i], own) > 1 - 1e-6; });
+                if (it != cut.end()) id = *it;
+                else s.normals.push_back(own), cut.push_back(id);
+                s.of[c / 3][c % 3] = id;
+                continue;
+            }
+            uint32_t bits = face.smoothing;
+            bool found = false;
+            for (auto& g : groups)
+                if (g.first & bits) {
+                    if (!found) id = g.second, found = true, g.first |= bits;
+                    else {                                    // the corner links two groups
+                        for (uint32_t d : corners)
+                            if (s.of[d / 3][d % 3] == g.second && d < c) s.of[d / 3][d % 3] = id;
+                        for (auto& e : groups)
+                            if (e.second == id) e.first |= g.first;
+                        g.first = 0;
+                    }
+                }
+            if (!found) groups.push_back({bits, id}), s.normals.push_back({});
+            s.of[c / 3][c % 3] = id;
+        }
+        for (uint32_t c : corners) {
+            auto& face = b.faces[c / 3];
+            if (!face.cut())
+                s.normals[s.of[c / 3][c % 3]] += cross(b.points[face.v[1]] - b.points[face.v[0]], b.points[face.v[2]] - b.points[face.v[0]]);
+        }
+        for (size_t i = begin; i < s.normals.size(); ++i) s.normals[i] = normalized(s.normals[i]);
+    }
+    return s;
 }
 
 Affine Geometry::transform(const Object* control, double t) const {
@@ -361,6 +423,8 @@ void Geometry::modify(Shaped& s, const Object& m, const Context& context, double
     }
     Body& b = s.body;
     if (b.points.empty()) return;
+    if (m.id.a != kUvwMap)
+        for (auto& f : b.faces) f.normal = {};     // the shape changes
     switch (m.id.a) {
     case kBend:
         bend(b, gizmo(m, context, t, true), p.number(0, t) * kPi / 180, p.number(1, t) * kPi / 180, p.integer(2, 2), p.number(4, t),

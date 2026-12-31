@@ -1,5 +1,6 @@
 // Union, intersection and difference of closed bodies, by cutting them along each other's planes
 // (binary space partitioning).
+#include <numeric>
 #include <memory>
 
 #include "MaxGeometry.hpp"
@@ -8,7 +9,7 @@ namespace rd4::max {
 namespace {
 
 struct Corner {
-    V3 p, map;
+    V3 p, map, shade;                 // the point, its texture coordinates and its normal
 };
 struct Polygon {
     std::vector<Corner> corners;
@@ -19,6 +20,7 @@ struct Polygon {
 
     void flip() {
         std::reverse(corners.begin(), corners.end());
+        for (auto& c : corners) c.shade = -c.shade;
         normal = -normal, w = -w;
     }
 };
@@ -57,7 +59,7 @@ struct Tree {
                 if (kind[i] != 1) b.corners.push_back(ci);
                 if ((kind[i] | kind[j]) == 3) {
                     double g = (n.w - dot(n.normal, ci.p)) / dot(n.normal, cj.p - ci.p);
-                    Corner c{lerp(ci.p, cj.p, g), lerp(ci.map, cj.map, g)};
+                    Corner c{lerp(ci.p, cj.p, g), lerp(ci.map, cj.map, g), normalized(lerp(ci.shade, cj.shade, g))};
                     f.corners.push_back(c), b.corners.push_back(c);
                 }
             }
@@ -142,9 +144,11 @@ struct Tree {
 
 std::vector<Polygon> polygons(const Body& b) {
     std::vector<Polygon> out;
-    for (auto& f : b.faces) {
+    Normals shades = smoothNormals(b);
+    for (size_t at = 0; at < b.faces.size(); ++at) {
+        auto& f = b.faces[at];
         Polygon p;
-        for (size_t i = 0; i < 3; ++i) p.corners.push_back({b.points[f.v[i]], f.map[i]});
+        for (size_t i = 0; i < 3; ++i) p.corners.push_back({b.points[f.v[i]], f.map[i], shades.normals[shades.of[at][i]]});
         V3 n = cross(p.corners[1].p - p.corners[0].p, p.corners[2].p - p.corners[0].p);
         if (length(n) < 1e-14) continue;
         p.normal = normalized(n), p.w = dot(p.normal, p.corners[0].p);
@@ -175,17 +179,76 @@ Body combine(const Body& a, const Body& b, Operation operation) {
 
     std::map<std::array<int64_t, 3>, uint32_t> welded;
     double grid = std::max(size * 1e-6, 1e-12);
-    for (auto& p : x.all()) {
-        std::vector<uint32_t> v;
+    struct Loop {
+        const Polygon* from;
+        struct At {
+            uint32_t first;           // the point
+            V3 second, shade;         // texture coordinates and normal
+        };
+        std::vector<At> corners;
+    };
+    std::vector<Loop> loops;
+    std::vector<Polygon> all = x.all();
+    for (auto& p : all) {
+        Loop l{&p, {}};
         for (auto& c : p.corners) {
             std::array<int64_t, 3> key{std::llround(c.p.x / grid), std::llround(c.p.y / grid), std::llround(c.p.z / grid)};
             auto [it, fresh] = welded.emplace(key, uint32_t(out.points.size()));
             if (fresh) out.points.push_back(c.p);
-            v.push_back(it->second);
+            if (l.corners.empty() || l.corners.back().first != it->second) l.corners.push_back({it->second, c.map, c.shade});
         }
-        for (size_t i = 1; i + 1 < v.size(); ++i)
-            if (v[0] != v[i] && v[i] != v[i + 1] && v[0] != v[i + 1])
-                out.faces.push_back({{v[0], v[i], v[i + 1]}, p.smoothing, p.material, {p.corners[0].map, p.corners[i].map, p.corners[i + 1].map}});
+        while (l.corners.size() > 1 && l.corners.front().first == l.corners.back().first) l.corners.pop_back();
+        if (l.corners.size() > 2) loops.push_back(std::move(l));
+    }
+    // A cut leaves points in the middle of its neighbours' edges. Put into those edges they close
+    // the cracks, and the faces on both sides are smoothed over them.
+    std::vector<uint32_t> sorted(out.points.size());
+    std::iota(sorted.begin(), sorted.end(), 0u);
+    std::sort(sorted.begin(), sorted.end(), [&](uint32_t i, uint32_t j) { return out.points[i].x < out.points[j].x; });
+    double near = 4 * grid;
+    for (auto& l : loops) {
+        std::vector<Loop::At> full;
+        for (size_t i = 0; i < l.corners.size(); ++i) {
+            auto &from = l.corners[i], &to = l.corners[(i + 1) % l.corners.size()];
+            full.push_back(from);
+            V3 p = out.points[from.first], way = out.points[to.first] - p;
+            double whole = dot(way, way);
+            std::vector<std::pair<double, uint32_t>> between;
+            auto first = std::lower_bound(sorted.begin(), sorted.end(), std::min(p.x, p.x + way.x) - near, [&](uint32_t k, double v) { return out.points[k].x < v; });
+            for (auto it = first; it != sorted.end() && out.points[*it].x <= std::max(p.x, p.x + way.x) + near; ++it) {
+                if (*it == from.first || *it == to.first) continue;
+                V3 q = out.points[*it] - p;
+                double f = dot(q, way) / whole;
+                if (f > 0 && f < 1 && length(q - way * f) < near) between.push_back({f, *it});
+            }
+            std::sort(between.begin(), between.end());
+            for (auto& [f, k] : between) full.push_back({k, lerp(from.second, to.second, f), normalized(lerp(from.shade, to.shade, f))});
+        }
+        // The polygon is convex, but has points on straight edges: take the best corner off each
+        // time, never one that leaves only a line.
+        auto area = [&](size_t i, size_t j, size_t k) {
+            return length(cross(out.points[full[j].first] - out.points[full[i].first], out.points[full[k].first] - out.points[full[i].first]));
+        };
+        double left = 0;
+        for (size_t i = 1; i + 1 < full.size(); ++i) left += area(0, i, i + 1);
+        double least = 1e-9 * left;
+        while (full.size() > 2) {
+            size_t n = full.size(), best = n;
+            double quality = 0;
+            for (size_t i = 0; i < n; ++i) {
+                size_t h = (i + n - 1) % n, k = (i + 1) % n;
+                double own = area(h, i, k);
+                if (own <= least || (n > 3 && left - own <= least)) continue;
+                V3 a1 = out.points[full[h].first], b1 = out.points[full[i].first], c1 = out.points[full[k].first];
+                double longest = std::max({dot(b1 - a1, b1 - a1), dot(c1 - b1, c1 - b1), dot(a1 - c1, a1 - c1)});
+                if (own / longest > quality) quality = own / longest, best = i;
+            }
+            if (best == n) break;
+            size_t h = (best + n - 1) % n, k = (best + 1) % n;
+            left -= area(h, best, k);
+            out.faces.push_back({{full[h].first, full[best].first, full[k].first}, l.from->smoothing, l.from->material, {full[h].second, full[best].second, full[k].second}, {full[h].shade, full[best].shade, full[k].shade}});
+            full.erase(full.begin() + long(best));
+        }
     }
     return out;
 }
