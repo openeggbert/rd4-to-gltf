@@ -1,7 +1,8 @@
 # rd4-to-gltf
 
 Converts scenes of Ray Dream Designer 3 (`.rd4`) and Ray Dream Studio 4/5 (`.rds`) to glTF 2.0:
-geometry, materials, textures, texts, lights, cameras and animations. C++20, no dependencies.
+geometry, materials, textures, texts, lights, cameras and animations. Scenes of 3D Studio MAX R1 to
+R3 (`.max`) are converted too, without MAX. C++20, no dependencies.
 
     cmake -B build
     cmake --build build -j3
@@ -40,9 +41,28 @@ Other deformers and shaders are ignored with a warning; none occurred in the 528
 made with. glTF has no counterpart for shadows' strength, reflections of other objects, lens flares
 and other post effects. Shadows and reflections are up to the viewer.
 
+### 3D Studio MAX
+
+| 3D Studio MAX | glTF |
+|---|---|
+| Nodes, groups, look-at targets | one node per object |
+| Meshes, primitives, texts, NURBS surfaces | meshes with smoothing groups and texture coordinates |
+| Extrude, Bevel, Lathe, Boolean, Edit Spline, UVW Map, MeshSmooth, Noise | applied to the mesh |
+| Animated Bend | morph targets |
+| Bezier, TCB and look-at controllers | animations |
+| Standard and multi/sub-object materials, bitmaps, gradient, checker, noise, bumps | base colour, textures, normal maps; the original values are in `extras.studioMax` |
+| Spot, direct and omni lights, cameras | `KHR_lights_punctual`, cameras |
+
+What is approximated or left out is listed in [docs/max.md](docs/max.md). The converter
+warns about it, except for effects such as flares, which are not looked at.
+
 ## Things to know
 
-* **Fonts.** Scenes name their fonts but do not contain them. The system's fonts are searched;
+* **Pictures of MAX scenes** are files of their own (TIFF, BMP, TGA, JPEG, PNG). They are searched
+  beside the scene and one directory up; others can be given with `--texture-dir` or
+  `--texture NAME=FILE`. A file of the same name in another format takes the place of a missing one,
+  with a warning.
+* **Fonts.** Ray Dream's scenes name their fonts but do not contain them. The system's fonts are searched;
   others can be given with `--font "Arial Black=/path/ariblk.ttf"` or `--font-dir`. A missing
   font is replaced, with a warning, and the text then has other proportions.
 * **Hidden objects** are left out, as in Ray Dream's renders; `--hidden` keeps them.
@@ -57,13 +77,13 @@ and other post effects. Shadows and reflections are up to the viewer.
 
 ## Checking the result
 
-`tools/preview.py` draws a GLB with Ray Dream's own shading model (NumPy, Pillow and a C++ compiler
-are needed), so that it can be compared with a render by Ray Dream:
+`tools/preview.py` draws a GLB with the original program's shading model (NumPy, Pillow and a C++ compiler
+are needed), so that it can be compared with an original render:
 
     tools/preview.py scene.glb picture.png --time 0.5
 
 `ctest --test-dir build` runs the tests. How the format works, and how that was found, is in
-[docs/format.md](docs/format.md).
+[docs/format.md](docs/format.md) and [docs/max.md](docs/max.md).
 
 ## Licence
 
