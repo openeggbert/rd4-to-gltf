@@ -58,7 +58,7 @@ void Json::write(std::string& out) const {
         char s[32];
         double v = std::isfinite(*d) ? *d : 0;
         if (std::abs(v) < 1e-12) v = 0;
-        std::snprintf(s, sizeof s, "%.8g", v);
+        std::snprintf(s, sizeof s, "%.9g", v);
         for (char* p = s; *p; ++p)
             if (*p == ',') *p = '.';
         out += s;
@@ -95,9 +95,11 @@ size_t GltfDocument::addView(const void* data, size_t size, int target) {
     return root["bufferViews"].push(std::move(view));
 }
 
-size_t GltfDocument::addFloats(const std::vector<float>& data, int n, bool vertexData, bool bounds) {
+size_t GltfDocument::addFloats(std::vector<float> data, int n, bool vertexData, bool bounds) {
     static_assert(sizeof(float) == 4);
     static const char* types[] = {"", "SCALAR", "VEC2", "VEC3", "VEC4"};
+    for (float& v : data)
+        if (std::abs(v) < 1e-12f) v = 0;      // as the bounds are written
     Json a = Json::object();
     a["bufferView"] = addView(data.data(), data.size() * 4, vertexData ? 34962 : 0);
     a["componentType"] = 5126;

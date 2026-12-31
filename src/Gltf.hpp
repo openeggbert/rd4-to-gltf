@@ -55,7 +55,7 @@ public:
     Json root = Json::object();
 
     // Adds floats as an accessor of SCALAR, VEC2, VEC3 or VEC4 and returns its index.
-    size_t addFloats(const std::vector<float>& data, int components, bool vertexData, bool bounds);
+    size_t addFloats(std::vector<float> data, int components, bool vertexData, bool bounds);
     size_t addIndices(const std::vector<uint32_t>& data, size_t vertexCount);
     size_t addImage(const std::vector<uint8_t>& png, const std::string& name);
     void useExtension(const std::string& name);

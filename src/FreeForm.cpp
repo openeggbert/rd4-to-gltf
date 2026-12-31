@@ -113,7 +113,8 @@ Sampled sampleLoop(const Sweep::Loop& loop, int steps) {
     if (seamT > 0) run(seamPiece, 0, seamT);
     if (out.open) out.points.push_back(cur), at.push_back(position);
     out.perimeter = position;
-    for (double& a : at) out.u.push_back(a / position);
+    // A section may be a mere point.
+    for (size_t i = 0; i < at.size(); ++i) out.u.push_back(position > 0 ? at[i] / position : double(i) / double(at.size()));
 
     // U grows towards the section's +x, that is clockwise.
     if (out.open && signedArea(out.points) > 0) {
@@ -573,7 +574,7 @@ Mesh tessellate(const Sweep& sweep, const Detail& detail) {
         uint32_t base = uint32_t(mesh.vertices.size()), width = uint32_t(kept.size());
         for (size_t r : keptRings)
             for (size_t k : kept)
-                mesh.add({point(r, k), {}, {rings[r].v / total, u(r, k)}, {u(r, k) * mesh.extent.x, rings[r].v}});
+                mesh.add({point(r, k), {}, {total > 0 ? rings[r].v / total : 0.0, u(r, k)}, {u(r, k) * mesh.extent.x, rings[r].v}});
         for (uint32_t r = 0; r + 1 < keptRings.size(); ++r)
             for (uint32_t k = 0; k + 1 < width; ++k) {
                 uint32_t a = base + r * width + k, b = a + 1, c = a + width, d = c + 1;
