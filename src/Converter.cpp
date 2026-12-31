@@ -872,7 +872,7 @@ private:
         f.facing = f.reflection;
         if (f.highlight > 0) {
             double n = std::max(256 * f.shininess, 2.0);
-            f.facing = std::max(f.facing, std::clamp(2.2 * f.highlight * 8 / (n + 2), 0.005, 0.18));
+            f.facing = std::max(f.facing, std::clamp(2 * f.highlight * 8 / (n + 2), 0.005, 0.18));
         } else if (f.reflection > 0.01) {
             f.roughness = 0.05;
         }

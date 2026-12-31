@@ -153,7 +153,7 @@ def material(g, m, keep, time):
     out.glow[:] = list(srgb(m.get('emissiveFactor', [0, 0, 0])))
     out.roughness = pbr.get('roughnessFactor', 1)
     own = at(m.get('extras', {}).get('rayDream', {}), time)
-    out.highlight = 2.2 * own.get('highlight', 0)
+    out.highlight = 2 * own.get('highlight', 0)
     out.reflection = own.get('reflection', 0)
     out.blend = m.get('alphaMode') == 'BLEND'
     out.twoSided = m.get('doubleSided', False)
