@@ -332,6 +332,16 @@ std::unique_ptr<Scene> readScene(Chunk root) {
         };
         look(*rset);
     }
+    // Without a choice (or with a stale one) the picture is taken by the first camera.
+    std::string first;
+    bool exists = false;
+    std::function<void(const Object&)> cameras = [&](const Object& o) {
+        if (o.kind == "ca" && first.empty()) first = o.name;
+        exists = exists || (o.kind == "ca" && o.name == s->activeCamera);
+        for (auto& c : o.children) cameras(c);
+    };
+    cameras(s->universe);
+    if (!exists) s->activeCamera = first;
     return s;
 }
 
