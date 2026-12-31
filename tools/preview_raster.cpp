@@ -12,7 +12,8 @@ struct Texture {
 };
 struct Material {
     float colour[4], glow[3], roughness, highlight, reflection;
-    int32_t blend, twoSided;
+    float ambient[3];               // how much of the ambient light it takes
+    int32_t blend, twoSided, facing;
     Texture base, rough, normal, emissive;
 };
 struct Light {
@@ -161,9 +162,9 @@ void draw(Canvas* cv, const float* screen, const float* eye, const float* normal
                 V view = li->orthographic ? V{0, 0, 1} : unit(p * -1);
                 float shiny = 2 / std::max(std::pow(rough, 4.f), 1e-5f) - 2, out[3];
                 // Ray Dream's ambient light is weaker where the surface turns away from the camera.
-                float facing = 0.75f + 0.25f * std::abs(dot(n, view)), own = 1 - m->reflection;
+                float facing = m->facing ? 0.75f + 0.25f * std::abs(dot(n, view)) : 1, own = 1 - m->reflection;
                 for (int k = 0; k < 3; ++k)
-                    out[k] = glow[k] + own * colour[k] * li->ambient[k] * facing + m->reflection * li->environment[k];
+                    out[k] = glow[k] + own * colour[k] * m->ambient[k] * li->ambient[k] * facing + m->reflection * li->environment[k];
                 for (int j = 0; j < li->count; ++j) {
                     const Light& g = li->lights[j];
                     V l{g.position[0], g.position[1], g.position[2]};

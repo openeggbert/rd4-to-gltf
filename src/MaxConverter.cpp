@@ -823,6 +823,7 @@ private:
         Json& original = j["extras"]["studioMax"];
         original["highlight"] = highlight;
         original["shininess"] = n / 256;
+        original["ambient"] = m.ambient, original["diffuse"] = m.diffuse;
         original["reflection"] = 0.0;
         out.material = doc_.root["materials"].push(std::move(j));
         return coverings_[id] = out;

@@ -17,8 +17,8 @@ class Texture(ctypes.Structure):
 
 class Material(ctypes.Structure):
     _fields_ = [('colour', ctypes.c_float * 4), ('glow', ctypes.c_float * 3), ('roughness', ctypes.c_float),
-                ('highlight', ctypes.c_float), ('reflection', ctypes.c_float), ('blend', ctypes.c_int32),
-                ('twoSided', ctypes.c_int32), ('base', Texture), ('rough', Texture), ('normal', Texture), ('emissive', Texture)]
+                ('highlight', ctypes.c_float), ('reflection', ctypes.c_float), ('ambient', ctypes.c_float * 3),
+                ('blend', ctypes.c_int32), ('twoSided', ctypes.c_int32), ('facing', ctypes.c_int32), ('base', Texture), ('rough', Texture), ('normal', Texture), ('emissive', Texture)]
 
 
 class Light(ctypes.Structure):
@@ -158,7 +158,15 @@ def material(g, m, keep, time):
     out.glow[:] = list(srgb(m.get('emissiveFactor', [0, 0, 0])))
     out.roughness = pbr.get('roughnessFactor', 1)
     own = at(original(m), time)
-    out.highlight = 2 * own.get('highlight', 0)
+    max_ = 'studioMax' in m.get('extras', {})
+    out.highlight = (1 if max_ else 2) * own.get('highlight', 0)
+    # 3D Studio MAX has a colour of its own for the ambient light; where the material has a
+    # picture, that is darker as much as the colour is than the diffuse one.
+    out.facing, out.ambient[:] = not max_, [1, 1, 1]
+    if 'ambient' in own:
+        a, d = np.array(own['ambient']), np.array(own['diffuse'])
+        whole = a.sum() / d.sum() if d.sum() > 0 else 0
+        out.ambient[:] = np.where(d > 0.01, a / np.maximum(d, 0.01), whole).tolist()
     out.reflection = own.get('reflection', 0)
     out.blend = m.get('alphaMode') == 'BLEND'
     out.twoSided = m.get('doubleSided', False)

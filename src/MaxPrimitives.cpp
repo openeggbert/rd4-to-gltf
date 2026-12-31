@@ -135,8 +135,8 @@ bool primitive(const Object& o, const Parameters& p, double t, Body& b) {
     auto slice = [&](int id) {
         Slice s;
         s.on = number(id) != 0 && number(id + 1) != number(id + 2);
-        // The slice starts and ends the other way around, and the angles are in degrees.
-        s.from = number(id + 2) * kPi / 180, s.to = number(id + 1) * kPi / 180;
+        // The slice starts and ends the other way around; unlike other angles these are in radians.
+        s.from = number(id + 2), s.to = number(id + 1);
         return s;
     };
     int mapping;                      // the parameter that turns texture coordinates on
@@ -147,8 +147,8 @@ bool primitive(const Object& o, const Parameters& p, double t, Body& b) {
         mapping = 6;
         break;
     case kChamferBox:
-        box(b, {number(1), number(0), number(2)}, {count(5, 1, 1), count(4, 1, 1), count(6, 1, 1)}, number(3), count(7, 1, 1), number(8, 1) != 0);
-        mapping = 9;
+        box(b, {number(1), number(0), number(2)}, {count(5, 1, 1), count(4, 1, 1), count(6, 1, 1)}, number(3), count(7, 1, 1), number(9, 1) != 0);
+        mapping = 8;
         break;
     case kSphere: {
         double r = number(0);

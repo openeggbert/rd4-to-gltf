@@ -292,11 +292,11 @@ Body lathe(const Shape& shape, const Parameters& p, const Affine& axis, double t
         int columns = full ? segments : segments + 1;
         uint32_t first = uint32_t(b.points.size());
         double reach = 0;
-        for (V2 q : l.points) reach = std::max(reach, std::abs((axis * V3{q.x, q.y, 0}).x));
+        for (V2 q : l.points) reach = std::max(reach, std::hypot((axis * V3{q.x, q.y, 0}).x, (axis * V3{q.x, q.y, 0}).y));
         for (V2 q : l.points) {
             V3 v = axis * V3{q.x, q.y, 0};
-            if (std::hypot(v.x, v.z) < 1e-4 * reach) v.x = v.z = 0;
-            for (int i = 0; i < columns; ++i) b.points.push_back(back * (M3::axisRotation(1, degrees * kPi / 180 * i / segments) * v));
+            if (std::hypot(v.x, v.y) < 1e-4 * reach) v.x = v.y = 0;
+            for (int i = 0; i < columns; ++i) b.points.push_back(back * (M3::axisRotation(2, degrees * kPi / 180 * i / segments) * v));
         }
         uint32_t group = 1;
         for (size_t j = 0; j < sides; ++j) {
@@ -310,7 +310,7 @@ Body lathe(const Shape& shape, const Parameters& p, const Affine& axis, double t
             }
         }
     }
-    if ((b.signedVolume() < 0) != (p.integer(5) != 0)) b.flip();
+    if (b.signedVolume() < 0) b.flip();
     return b;
 }
 
