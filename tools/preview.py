@@ -127,12 +127,9 @@ def material(g, m, keep):
     out.colour[:] = list(srgb(colour[:3])) + [colour[3]]
     out.glow[:] = list(srgb(m.get('emissiveFactor', [0, 0, 0])))
     out.roughness = pbr.get('roughnessFactor', 1)
-    ext = m.get('extensions', {})
-    if ext.get('KHR_materials_specular', {}).get('specularFactor', 1) > 0:
-        ior = ext.get('KHR_materials_ior', {}).get('ior', 1.5)
-        n = 2 / max(out.roughness, 0.01) ** 4 - 2
-        out.highlight = ((ior - 1) / (ior + 1)) ** 2 * (n + 2) / 8
-    out.reflection = ext.get('KHR_materials_clearcoat', {}).get('clearcoatFactor', 0)
+    own = m.get('extras', {}).get('rayDream', {})
+    out.highlight = 2.2 * own.get('highlight', 0)
+    out.reflection = own.get('reflection', 0)
     out.blend = m.get('alphaMode') == 'BLEND'
     out.twoSided = m.get('doubleSided', False)
 
@@ -162,7 +159,7 @@ def render(g, size, time=0.0, camera=None, samples=3, lit=True):
         return c.get('name') == camera if camera else c.get('extras', {}).get('active', False)
     view = next((i for i in cams if wanted(i)), None)
     if view is None:
-        raise SystemExit('no such camera: %s' % camera)
+        raise ValueError('no such camera: %s' % camera)
     cam = g.json['cameras'][g.nodes[view]['camera']]
     frame = world[view].copy()
     frame[:3, :3] /= np.linalg.norm(frame[:3, :3], axis=0)
@@ -173,7 +170,7 @@ def render(g, size, time=0.0, camera=None, samples=3, lit=True):
     extras = g.json['scenes'][0].get('extras', {}).get('rayDream', {})
     lighting = Lighting()
     lighting.orthographic = ortho
-    lighting.ambient[:] = [0.8 * v for v in extras.get('ambient', [0, 0, 0])]
+    lighting.ambient[:] = extras.get('ambient', [0, 0, 0])
     lighting.environment[:] = extras.get('background', [0, 0, 0])
     lights = g.json.get('extensions', {}).get('KHR_lights_punctual', {}).get('lights', [])
     for i, n in enumerate(g.nodes):

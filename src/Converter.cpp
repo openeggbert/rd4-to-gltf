@@ -256,7 +256,8 @@ private:
         if (o.kind == "ca" && opt_.cameras)
             if (auto c = camera(o)) children.push_back(*c);
         if (o.kind == "li" && opt_.lights) light(o, node);
-        if ((o.kind == "ca" || o.kind == "li") && children.empty() && !node.find("extensions")) return std::nullopt;
+        if ((o.kind == "ca" || o.kind == "li") && children.empty() && !node.find("extensions") && !node.find("children"))
+            return std::nullopt;
         if (o.isGroup() && children.empty()) return std::nullopt;
 
         place(node, pose(rest_));
@@ -348,6 +349,17 @@ private:
         }
         doc_.useExtension("KHR_lights_punctual");
         size_t index = doc_.root["extensions"]["KHR_lights_punctual"]["lights"].push(std::move(j));
+        if (auto towards = k->numbers("dire"); k->tag == "dist" && towards && towards->size() >= 3) {
+            // A distant light shines from "dire", whichever way the object itself points.
+            V3 z = normalized({(*towards)[0], (*towards)[1], (*towards)[2]}, {0, 0, 1});
+            V3 x = normalized(cross(std::abs(z.z) < 0.9 ? V3{0, 0, 1} : V3{1, 0, 0}, z));
+            Json beam = Json::object();
+            beam["name"] = o.name + " beam";
+            beam["rotation"] = toQuat(o.rotationAt(rest_).transposed() * M3::columns(x, cross(z, x), z));
+            beam["extensions"]["KHR_lights_punctual"]["light"] = index;
+            node["children"] = Json::array({doc_.root["nodes"].push(std::move(beam))});
+            return;
+        }
         node["extensions"]["KHR_lights_punctual"]["light"] = index;
     }
 
@@ -791,21 +803,27 @@ private:
                 m["emissiveFactor"] = V3{std::min(glow.x, 1.0), std::min(glow.y, 1.0), std::min(glow.z, 1.0)};
         if (blend) m["alphaMode"] = "BLEND";
         if (blend || !mesh.closed) m["doubleSided"] = true;
-        // The highlight's strength becomes the reflectance at normal incidence.
-        if (highlight <= 0) {
+        // Ray Dream mixes the surroundings into a reflecting surface and adds the highlight. Both
+        // are the reflectance at normal incidence here, which mixes the same way.
+        double reflection = std::clamp(values[kReflection].x, 0.0, 1.0), f0 = reflection;
+        if (highlight > 0) {
+            double n = std::max(256 * shininess, 2.0);
+            f0 = std::max(f0, std::clamp(2.2 * highlight * 8 / (n + 2), 0.005, 0.18));
+        } else if (reflection > 0.01) {
+            pbr["roughnessFactor"] = 0.05;
+        }
+        if (f0 < 0.001) {
             m["extensions"]["KHR_materials_specular"]["specularFactor"] = 0.0;
             doc_.useExtension("KHR_materials_specular");
         } else {
-            double n = std::max(256 * shininess, 2.0);
-            double f0 = std::clamp(2.2 * highlight * 8 / (n + 2), 0.005, 0.18), root = std::sqrt(f0);
+            double root = std::sqrt(std::min(f0, 0.98));
             m["extensions"]["KHR_materials_ior"]["ior"] = (1 + root) / (1 - root);
             doc_.useExtension("KHR_materials_ior");
         }
-        if (double r = std::clamp(values[kReflection].x, 0.0, 1.0); r > 0.01) {
-            m["extensions"]["KHR_materials_clearcoat"]["clearcoatFactor"] = r;
-            m["extensions"]["KHR_materials_clearcoat"]["clearcoatRoughnessFactor"] = 0.0;
-            doc_.useExtension("KHR_materials_clearcoat");
-        }
+        Json& original = m["extras"]["rayDream"];
+        original["highlight"] = highlight;
+        original["shininess"] = shininess;
+        original["reflection"] = reflection;
         std::string text;
         m.write(text);
         auto [same, fresh] = written_.emplace(text, 0);

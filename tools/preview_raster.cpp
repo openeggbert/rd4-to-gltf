@@ -137,8 +137,10 @@ void draw(Canvas* cv, const float* screen, const float* eye, const float* normal
                 }
                 V view = li->orthographic ? V{0, 0, 1} : unit(p * -1);
                 float shiny = 2 / std::max(std::pow(rough, 4.f), 1e-5f) - 2, out[3];
+                // Ray Dream's ambient light is weaker where the surface turns away from the camera.
+                float facing = 0.75f + 0.25f * std::abs(dot(n, view)), own = 1 - m->reflection;
                 for (int k = 0; k < 3; ++k)
-                    out[k] = glow[k] + colour[k] * li->ambient[k] + m->reflection * li->environment[k];
+                    out[k] = glow[k] + own * colour[k] * li->ambient[k] * facing + m->reflection * li->environment[k];
                 for (int j = 0; j < li->count; ++j) {
                     const Light& g = li->lights[j];
                     V l{g.position[0], g.position[1], g.position[2]};
@@ -152,7 +154,7 @@ void draw(Canvas* cv, const float* screen, const float* eye, const float* normal
                     float nl = std::max(dot(n, l), 0.f) * strength;
                     if (nl <= 0) continue;
                     float hl = std::pow(std::max(dot(n, unit(l + view)), 0.f), shiny) * m->highlight * strength;
-                    for (int k = 0; k < 3; ++k) out[k] += g.colour[k] * (colour[k] * nl + hl);
+                    for (int k = 0; k < 3; ++k) out[k] += g.colour[k] * (own * colour[k] * nl + hl);
                 }
                 for (float& k : out) k = std::min(k, 1.f);
                 if (m->blend) {
