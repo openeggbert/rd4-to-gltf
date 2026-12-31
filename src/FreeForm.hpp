@@ -28,6 +28,7 @@ struct Sweep {
         bool filled = false;
     };
     std::vector<Point> points;
+    bool pipeline = false;                  // sections perpendicular to the path, not all parallel
 };
 
 Sweep readSweep(const Chunk& master);

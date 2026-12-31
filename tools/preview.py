@@ -192,8 +192,9 @@ def shadow_map(light, points, calls, keep, size=1500):
     keep.append(depth)
 
 
-def render(g, size, time=0.0, camera=None, samples=3, lit=True, shadows=True):
-    """An RGBA array (0..1, not premultiplied) of size (width, height)."""
+def render(g, size, time=0.0, camera=None, samples=3, lit=True, shadows=True, offset=(0, 0)):
+    """An RGBA array (0..1, not premultiplied) of size (width, height), moved by offset pixels.
+    Ray Dream's own pictures lie half a pixel to the right and down."""
     global LIB
     LIB = LIB or raster()
     world, weights = g.poses(time)
@@ -276,8 +277,8 @@ def render(g, size, time=0.0, camera=None, samples=3, lit=True, shadows=True):
         depth = -eye[:, 2]
         k = np.ones_like(depth) if ortho else np.maximum(depth, 1e-6)
         screen = np.empty((len(eye), 4), np.float32)
-        screen[:, 0] = w / 2 + eye[:, 0] / k / half * h / 2
-        screen[:, 1] = h / 2 - eye[:, 1] / k / half * h / 2
+        screen[:, 0] = w / 2 + offset[0] * samples + eye[:, 0] / k / half * h / 2
+        screen[:, 1] = h / 2 + offset[1] * samples - eye[:, 1] / k / half * h / 2
         screen[:, 2] = depth if ortho else -1 / k
         screen[:, 3] = 1 if ortho else np.where(depth > 1e-3, depth, 0)
         uv = np.ascontiguousarray(g.accessor(p['attributes']['TEXCOORD_0'])) if 'TEXCOORD_0' in p['attributes'] else None

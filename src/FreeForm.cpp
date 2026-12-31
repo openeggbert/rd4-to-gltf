@@ -22,6 +22,8 @@ struct Sampled {
     std::vector<V2> points;
     std::vector<double> u;     // 0..1 from the top; points.size() entries
     double perimeter = 0;
+    bool open = false;         // a line, not an outline: nothing joins its ends
+    V2 low, high;              // the box of the control points
 };
 using SampledSection = std::vector<Sampled>;
 
@@ -59,19 +61,18 @@ Sampled sampleLoop(const Sweep::Loop& loop, int steps) {
         }
         cur = s.end;
     }
-    Sweep::Segment closing;
-    if (length(cur - loop.start) > 1e-6) {
-        closing.line = true;
-        closing.end = loop.start;
-        pieces.push_back({cur, &closing});
-    }
     Sampled out;
+    out.open = length(cur - loop.start) > 1e-4;
+    out.low = out.high = loop.start;
+    for (auto& s : loop.segments)
+        for (V2 p : {s.line ? s.end : s.c1, s.line ? s.end : s.c2, s.end})
+            out.low = {std::min(out.low.x, p.x), std::min(out.low.y, p.y)}, out.high = {std::max(out.high.x, p.x), std::max(out.high.y, p.y)};
     if (pieces.size() < 2 && (pieces.empty() || pieces[0].s->line)) return out;
 
     // The seam: the highest crossing of the vertical line through the middle of the box.
     double middle = (lo + hi) / 2, top = -1e300, seamT = 0;
     size_t seamPiece = 0;
-    for (size_t i = 0; i < pieces.size(); ++i) {
+    for (size_t i = 0; i < pieces.size() && !out.open; ++i) {
         constexpr int n = 64;
         V2 a = evaluate(pieces[i].from, *pieces[i].s, 0);
         for (int k = 1; k <= n; ++k) {
@@ -110,11 +111,16 @@ Sampled sampleLoop(const Sweep::Loop& loop, int steps) {
     run(seamPiece, seamT, 1);
     for (size_t k = 1; k < pieces.size(); ++k) run((seamPiece + k) % pieces.size(), 0, 1);
     if (seamT > 0) run(seamPiece, 0, seamT);
+    if (out.open) out.points.push_back(cur), at.push_back(position);
     out.perimeter = position;
     for (double& a : at) out.u.push_back(a / position);
 
     // U grows towards the section's +x, that is clockwise.
-    if (signedArea(out.points) > 0) {
+    if (out.open && signedArea(out.points) > 0) {
+        std::reverse(out.points.begin(), out.points.end());
+        std::reverse(out.u.begin(), out.u.end());
+        for (double& u : out.u) u = 1 - u;
+    } else if (signedArea(out.points) > 0) {
         std::reverse(out.points.begin() + 1, out.points.end());
         std::reverse(out.u.begin() + 1, out.u.end());
         for (size_t i = 1; i < out.u.size(); ++i) out.u[i] = 1 - out.u[i];
@@ -125,27 +131,53 @@ Sampled sampleLoop(const Sweep::Loop& loop, int steps) {
 SampledSection sampleSection(const Sweep::Section& section, int steps) {
     SampledSection out;
     for (auto& loop : section)
-        if (Sampled s = sampleLoop(loop, steps); s.points.size() >= 3) out.push_back(std::move(s));
+        if (Sampled s = sampleLoop(loop, steps); s.points.size() >= (s.open ? 2 : 3)) out.push_back(std::move(s));
     return out;
 }
 
 Sampled resample(const Sampled& s, size_t n) {
-    if (s.points.size() == n) return s;
+    size_t size = s.points.size(), pieces = s.open ? size - 1 : size;
+    if (size == n) return s;
     std::vector<double> d{0};
-    for (size_t i = 0; i < s.points.size(); ++i)
-        d.push_back(d.back() + length(s.points[(i + 1) % s.points.size()] - s.points[i]));
-    Sampled out;
-    out.perimeter = s.perimeter;
+    for (size_t i = 0; i < pieces; ++i) d.push_back(d.back() + length(s.points[(i + 1) % size] - s.points[i]));
+    Sampled out = s;
+    out.points.clear(), out.u.clear();
     size_t k = 0;
     for (size_t i = 0; i < n; ++i) {
-        double at = d.back() * double(i) / double(n);
+        double at = d.back() * double(i) / double(s.open ? n - 1 : n);
         while (k + 2 < d.size() && d[k + 1] <= at) ++k;
-        double f = d[k + 1] > d[k] ? (at - d[k]) / (d[k + 1] - d[k]) : 0;
-        size_t next = (k + 1) % s.points.size();
+        double f = d[k + 1] > d[k] ? std::min((at - d[k]) / (d[k + 1] - d[k]), 1.0) : 0;
+        size_t next = (k + 1) % size;
         out.points.push_back(s.points[k] * (1 - f) + s.points[next] * f);
         out.u.push_back(s.u[k] * (1 - f) + (next ? s.u[next] : 1.0) * f);
     }
     return out;
+}
+
+// The box that the envelopes scale, and the point that they scale it around.
+struct Frame {
+    V2 low{1e300, 1e300}, high{-1e300, -1e300}, middle;
+};
+Frame frameOf(const SampledSection& section) {
+    Frame f;
+    for (auto& l : section)
+        f.low = {std::min(f.low.x, l.low.x), std::min(f.low.y, l.low.y)}, f.high = {std::max(f.high.x, l.high.x), std::max(f.high.y, l.high.y)};
+    f.middle = (f.low + f.high) * 0.5;
+    if (section.size() == 1 && section[0].open) {
+        // Ray Dream takes another point for an open line. How it finds it is not known; the
+        // centroid is close to it for the leaves that were measured.
+        auto& p = section[0].points;
+        double area = 0;
+        V2 sum;
+        for (size_t i = 0; i < p.size(); ++i) {
+            V2 a = p[i], b = p[(i + 1) % p.size()];
+            double w = cross(a, b);
+            area += w, sum = sum + (a + b) * w;
+        }
+        V2 c = std::abs(area) > 1e-9 ? sum * (1 / (3 * area)) : f.middle;
+        if (c.x > f.low.x && c.x < f.high.x && c.y > f.low.y && c.y < f.high.y) f.middle = c;
+    }
+    return f;
 }
 
 // Gives every section the same loops with equal numbers of points, so that they can be blended.
@@ -170,6 +202,7 @@ void unify(std::vector<SampledSection>& sections) {
             V2 c;
             for (V2 p : s.points) c = c + p * (1.0 / double(n));
             std::fill(s.points.begin(), s.points.end(), c);
+            s.low = s.high = c;
             out[i].push_back(std::move(s));
         }
     }
@@ -248,6 +281,7 @@ Sweep readSweep(const Chunk& master) {
     const Chunk* ph = master.chunk("ph");
     if (!ph) throw std::runtime_error("free form without a path");
     Sweep sweep;
+    sweep.pipeline = master.integer("pi", 0) != 0;
     auto vec = [](const Chunk& c, const char* tag) {
         auto v = c.numbers(tag);
         return v && v->size() >= 3 ? V3{(*v)[0], (*v)[1], (*v)[2]} : V3{};
@@ -383,6 +417,58 @@ Mesh tessellate(const Sweep& sweep, const Detail& detail) {
     for (auto& l : sections[0]) sizes.push_back(l.points.size());
     for (size_t i = 0; i + 1 < pts.size(); ++i) {
         double p0 = bounds[i], p1 = bounds[i + 1];
+        const auto &s0 = sections[i], &s1 = sections[i + 1];
+        if (!sweep.pipeline) {
+            // Parallel sections. Each envelope is a curve in space of its own that a side of the
+            // section's box follows: it leaves the point in the path's direction for its handle's
+            // distance while it moves away from the box's middle by its scale.
+            V3 chord = normalized(pts[i + 1].at - pts[i].at, {0, 1, 0});
+            V3 leave = normalized(handle(pts[i].next, pts[i].at) - pts[i].at, chord);
+            V3 arrive = normalized(pts[i + 1].at - handle(pts[i + 1].previous, pts[i + 1].at), chord);
+            struct Side {
+                V3 at[4];
+                double scale[4];
+            };
+            bool line = true;
+            auto side = [&](Sweep::Envelope Sweep::Point::*e) {
+                const auto &a = pts[i].*e, &b = pts[i + 1].*e;
+                line = line && std::abs(a.next.y) < 1e-3 && std::abs(b.previous.y) < 1e-3 &&
+                       std::abs(a.next.x - a.value) < 1e-3 && std::abs(b.previous.x - b.value) < 1e-3;
+                return Side{{pts[i].at, pts[i].at + leave * a.next.y, pts[i + 1].at - arrive * b.previous.y, pts[i + 1].at},
+                            {a.value, a.next.x, b.previous.x, b.value}};
+            };
+            Side top = side(&Sweep::Point::top), bottom = side(&Sweep::Point::bottom), left = side(&Sweep::Point::left),
+                 right = side(&Sweep::Point::right);
+            auto mix = [](double a, double b, double f) { return a * (1 - f) + b * f; };
+            Frame from = frameOf(s0), to = frameOf(s1);
+            for (int k = rings.empty() ? 0 : 1; k <= detail.pathSteps; ++k) {
+                double f = double(k) / detail.pathSteps;
+                auto centre = [&](const Side& c) { return line ? lerp(c.at[0], c.at[3], f) : bezier(c.at[0], c.at[1], c.at[2], c.at[3], f); };
+                auto scale = [&](const Side& c) {
+                    return line ? mix(c.scale[0], c.scale[3], f) : bezier(c.scale[0], c.scale[1], c.scale[2], c.scale[3], f);
+                };
+                Ring ring;
+                ring.v = ring.position = p0 + f * (p1 - p0);
+                V3 ct = centre(top), cb = centre(bottom), cl = centre(left), cr = centre(right);
+                double st = scale(top), sb = scale(bottom), sl = scale(left), sr = scale(right);
+                double run = pts[i + 1].at.y - pts[i].at.y;
+                double blend = std::abs(run) > 1e-6 ? std::clamp(((ct.y + cb.y) / 2 - pts[i].at.y) / run, 0.0, 1.0) : f;
+                V2 low = from.low * (1 - blend) + to.low * blend, high = from.high * (1 - blend) + to.high * blend;
+                V2 middle = from.middle * (1 - blend) + to.middle * blend;
+                V2 size{std::max(high.x - low.x, 1e-9), std::max(high.y - low.y, 1e-9)};
+                double x0 = cl.x - middle.x + (middle.x - low.x) * sl, x1 = cr.x - middle.x - (high.x - middle.x) * sr;
+                double z0 = cb.z + middle.y - (middle.y - low.y) * sb, z1 = ct.z + middle.y + (high.y - middle.y) * st;
+                for (size_t j = 0; j < s0.size(); ++j)
+                    for (size_t n = 0; n < s0[j].points.size(); ++n) {
+                        V2 q = s0[j].points[n] * (1 - blend) + s1[j].points[n] * blend;
+                        double wx = (q.x - low.x) / size.x, wy = (q.y - low.y) / size.y;
+                        ring.points.push_back({mix(x0, x1, wx), (mix(cb.y, ct.y, wy) + mix(cl.y, cr.y, wx)) / 2, mix(z0, z1, wy)});
+                        ring.u.push_back(s0[j].u[n] * (1 - blend) + s1[j].u[n] * blend);
+                    }
+                rings.push_back(std::move(ring));
+            }
+            continue;
+        }
         struct Curve {
             V2 a, b, c, d;
             bool line;
@@ -423,7 +509,6 @@ Mesh tessellate(const Sweep& sweep, const Detail& detail) {
             double st = scaleAt(t, ring.position), sb = scaleAt(b, ring.position), sl = scaleAt(l, ring.position),
                    sr = scaleAt(r, ring.position);
             double blend = p1 > p0 ? (ring.position - p0) / (p1 - p0) : 0;
-            const auto &s0 = sections[i], &s1 = sections[i + 1];
             for (size_t j = 0; j < s0.size(); ++j)
                 for (size_t n = 0; n < s0[j].points.size(); ++n) {
                     V2 q = s0[j].points[n] * (1 - blend) + s1[j].points[n] * blend;
@@ -464,14 +549,16 @@ Mesh tessellate(const Sweep& sweep, const Detail& detail) {
 
     Mesh mesh;
     mesh.extent = {sections[0][0].perimeter, total};
-    mesh.periodicU = true;
+    bool anyOpen = false;
+    for (auto& l : sections[0]) anyOpen = anyOpen || l.open;
+    mesh.periodicU = !sections[0][0].open;
     mesh.periodicV = closedPath;
     size_t first = 0;
     for (size_t j = 0; j < sizes.size(); ++j) {
-        size_t n = sizes[j];
+        size_t n = sizes[j], last = sections[0][j].open ? n - 1 : n;
         auto point = [&](size_t r, size_t k) { return rings[r].points[first + k % n]; };
         auto u = [&](size_t r, size_t k) { return k == n ? 1.0 : rings[r].u[first + k]; };
-        auto kept = keep(n + 1, [&](size_t a, size_t b) {
+        auto kept = keep(last + 1, [&](size_t a, size_t b) {
             for (size_t r : keptRings)
                 for (size_t m = a + 1; m < b; ++m) {
                     V3 d = point(r, b) - point(r, a);
@@ -496,7 +583,7 @@ Mesh tessellate(const Sweep& sweep, const Detail& detail) {
     }
 
     bool filled = pts.front().filled || pts.back().filled;
-    if (filled && !closedPath) {
+    if (filled && !closedPath && !anyOpen) {
         for (int end = 0; end < 2; ++end) {
             const Ring& ring = end ? rings.back() : rings.front();
             const auto& section = end ? sections.back() : sections.front();
@@ -519,7 +606,7 @@ Mesh tessellate(const Sweep& sweep, const Detail& detail) {
         }
     }
     orientConsistently(mesh);
-    mesh.closed = filled || closedPath;
+    mesh.closed = (filled || closedPath) && !anyOpen;
     computeNormals(mesh, 45);
     return mesh;
 }
