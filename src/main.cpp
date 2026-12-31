@@ -1,7 +1,11 @@
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -129,10 +133,14 @@ int main(int argc, char** argv) {
         std::sort(found.begin(), found.end());
         // A scene may exist both as .rd4 and .rds.
         std::map<fs::path, int> stems;
+        std::set<fs::path> taken;
         for (auto& [in, to] : found) ++stems[fs::path(to).replace_extension()];
         for (auto& [in, to] : found) {
             fs::path out = fs::path(to).replace_extension();
             if (stems[out] > 1) out += to.extension() == ".rds" ? "_rds" : "_rd4";
+            // Files of the same name from different places.
+            fs::path plain = out;
+            for (int n = 2; !taken.insert(out).second; ++n) out = plain, out += "_" + std::to_string(n);
             out += "." + format;
             jobs.push_back({in, fs::path(outDir) / out});
         }
