@@ -629,6 +629,10 @@ private:
         if (master.tag == "fogg") return fogMesh(master);
         auto mesh = masterMesh(master);
         if (!mesh) return std::nullopt;
+        if (defo)
+            for (const Chunk* d : defo->chunks())
+                if (d->tag != "affi" && d->tag != "twis" && d->tag != "wave" && d->tag != "nexp")
+                    warn("unknown deformer \"" + d->tag + "\" ignored");
         if (defo && (defo->chunk("twis") || defo->chunk("wave"))) {
             auto [it, fresh] = deformed_.emplace(o.chunk, nullptr);
             if (fresh) {
