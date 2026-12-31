@@ -27,6 +27,7 @@ scenes also carry the suffix `.rd4`; they are refused.
 * `Scal` scales an instance's own geometry but not its children; on a group it scales the
   contents. `defo/affi` scales the master per axis, `xyzS` (Studio 5) likewise.
 * `Cloa 0` hides an object from renders. Cameras count whatever it says.
+* An instance may be nothing but its `ob` (Amapi writes such scenes); it then sits at the origin.
 * `link` joints turn or slide an object about its hot point within its `mat` frame.
 
 ## Time
