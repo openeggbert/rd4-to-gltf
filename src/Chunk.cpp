@@ -117,7 +117,7 @@ std::string latin1ToUtf8(std::string_view text) {
 namespace {
 
 std::string_view trimmed(std::string_view s) {
-    const char* ws = " \t\r\n\v\f";
+    const char* ws = " \t\r\n\v\f\xa0";     // files edited by hand are indented with no-break spaces
     const size_t a = s.find_first_not_of(ws);
     if (a == std::string_view::npos) return {};
     return s.substr(a, s.find_last_not_of(ws) - a + 1);
@@ -203,7 +203,7 @@ Chunk parseFile(const std::string& path) {
     if (data.compare(0, 3, "3DC") != 0)
         throw std::runtime_error("not a Ray Dream scene (no \"3DC\" header): " + path);
     Chunk root = parseText(data);
-    if (!root.chunk("sc")) throw std::runtime_error("no scene chunk (binary Ray Dream file?): " + path);
+    if (!root.chunk("sc")) throw std::runtime_error("no scene chunk: " + path);
     return root;
 }
 

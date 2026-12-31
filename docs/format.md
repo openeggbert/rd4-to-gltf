@@ -1,6 +1,6 @@
 # Notes on Ray Dream's scene files
 
-There is no public description of the format. What follows was read out of 526 scenes and measured
+There is no public description of the format. What follows was read out of 528 scenes and measured
 on renders that Ray Dream Studio 4.1 made of them and of small scenes written for the purpose.
 Items marked *(fitted)* or *(guess)* are approximations. The sources repeat the details where they
 are used.
@@ -17,8 +17,11 @@ Text in Latin-1, a tree of tagged chunks, one item a line:
      TABL { ... }      tables: IMAP holds the bitmaps, by REFN
      }
 
-Bitmaps are tiles of PackBits in hexadecimal (`TILE $...$`), or raw bytes in older files. Binary
-scenes also carry the suffix `.rd4`; they are refused.
+Bitmaps are tiles of PackBits in hexadecimal (`TILE $...$`), or raw bytes in older files. Files
+that were edited by hand may be indented with no-break spaces.
+
+The older `.rd3` is text as well, but writes the points of free forms differently (`v3` in place of
+`sap`); those forms are left out with a warning.
 
 ## Objects
 

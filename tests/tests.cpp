@@ -90,6 +90,8 @@ void chunks() {
     CHECK(!a->path({"d", "x"}));
     CHECK(c.integer("z", 0) == 4);
     CHECK(c.number("none", 5) == 5);
+    Chunk edited = parseText("a {\r\n\xa0 b 3\r\n\xa0\xa0 d {\r\n\xa0\xa0\xa0 }\r\n\xa0 }\r\n");      // no-break spaces
+    CHECK(edited.path({"a", "d"}) && edited.chunk("a")->number("b", 0) == 3);
     bool refused = false;
     try {
         readScene(parseText("junk"));

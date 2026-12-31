@@ -36,7 +36,7 @@ files become `scene_rd4.glb` and `scene_rds.glb`.
 | Ambient light, background colour | `extras.rayDream` of the scene |
 | Fog | crossing stacks of translucent slices |
 
-Other deformers and shaders are ignored with a warning; none occurred in the 526 scenes this was
+Other deformers and shaders are ignored with a warning; none occurred in the 528 scenes this was
 made with. glTF has no counterpart for shadows' strength, reflections of other objects, lens flares
 and other post effects. Shadows and reflections are up to the viewer.
 
