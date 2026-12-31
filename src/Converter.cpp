@@ -174,7 +174,8 @@ private:
     }
 
     std::optional<size_t> object(const Object& o, const Object* parent) {
-        if (o.hidden && !opt_.hidden) return std::nullopt;
+        // A hidden camera still takes pictures.
+        if (o.hidden && !opt_.hidden && o.kind != "ca") return std::nullopt;
         std::vector<size_t> children;
         for (auto& c : o.children)
             if (auto n = object(c, &o)) children.push_back(*n);
@@ -331,6 +332,7 @@ private:
         j["color"] = strongest > 0 ? c * (1 / strongest) : V3{1, 1, 1};
         // Ray Dream's light does not fade with the distance: the strength is the one at the scene.
         double distance = std::max(length(world(o).translation - centre()), 1e-3);
+        if (k->tag != "dist") j["extras"]["distance"] = distance;
         if (k->tag == "dist") {
             j["type"] = "directional", j["intensity"] = strongest * kPi;
         } else if (k->tag == "spot") {

@@ -1,8 +1,8 @@
 // Ray Dream's tiled bitmaps.
 //
 // "TDTA" holds one "TILE $...$" per tile, row by row: hex digits, FFFFFFFF, then one PackBits
-// stream for the whole tile. Older files have "tdta"/"tile" with raw length-prefixed bytes and no
-// FFFFFFFF. 32-bit tiles are three planes (red, green, blue). Palettes are 00RRGGBB entries.
+// stream for the whole tile. Older files have "tdta"/"tile" with raw bytes (the reader has
+// taken their length prefix off) and no FFFFFFFF. 32-bit tiles are three planes (red, green, blue). Palettes are 00RRGGBB entries.
 #include "Image.hpp"
 
 #include <stdexcept>
@@ -22,11 +22,7 @@ std::vector<uint8_t> fromHex(const std::string& text) {
     return out;
 }
 
-// "$" + 8 hex digits of length + the bytes (the reader has dropped the CR and the closing "$").
-std::vector<uint8_t> fromRaw(const std::string& text) {
-    size_t skip = std::min<size_t>(9, text.size());
-    return {text.begin() + skip, text.end()};
-}
+std::vector<uint8_t> fromRaw(const std::string& bytes) { return {bytes.begin(), bytes.end()}; }
 
 std::vector<uint8_t> unpackBits(const std::vector<uint8_t>& in, size_t from, size_t size) {
     std::vector<uint8_t> out;

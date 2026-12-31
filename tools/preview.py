@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""Draws a GLB file of rd4-to-gltf with Ray Dream's own shading model, to compare it with
+Ray Dream's renders. Needs numpy and Pillow, and a C++ compiler on the first run.
+
+    preview.py SCENE.glb OUT.png [--time SECONDS] [--camera NAME] [--size WxH] [--samples 3]
+"""
+import argparse, ctypes, hashlib, io, json, math, os, struct, subprocess, tempfile
+import numpy as np
+from PIL import Image
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+class Texture(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_int32) for n in ('width', 'height', 'channels', 'wrapS', 'wrapT')] + [('data', ctypes.c_void_p)]
+
+
+class Material(ctypes.Structure):
+    _fields_ = [('colour', ctypes.c_float * 4), ('glow', ctypes.c_float * 3), ('roughness', ctypes.c_float),
+                ('highlight', ctypes.c_float), ('reflection', ctypes.c_float), ('blend', ctypes.c_int32),
+                ('twoSided', ctypes.c_int32), ('base', Texture), ('rough', Texture), ('normal', Texture), ('emissive', Texture)]
+
+
+class Light(ctypes.Structure):
+    _fields_ = [('position', ctypes.c_float * 4), ('direction', ctypes.c_float * 3), ('colour', ctypes.c_float * 3),
+                ('cosInner', ctypes.c_float), ('cosOuter', ctypes.c_float)]
+
+
+class Lighting(ctypes.Structure):
+    _fields_ = [('ambient', ctypes.c_float * 3), ('environment', ctypes.c_float * 3), ('count', ctypes.c_int32),
+                ('orthographic', ctypes.c_int32), ('lights', Light * 16)]
+
+
+def raster():
+    source = os.path.join(HERE, 'preview_raster.cpp')
+    tag = hashlib.sha1(open(source, 'rb').read()).hexdigest()[:12]
+    path = os.path.join(tempfile.gettempdir(), 'rd4_preview_%d_%s.so' % (os.getuid(), tag))
+    if not os.path.exists(path):
+        part = path + '.%d' % os.getpid()
+        subprocess.check_call(['c++', '-std=c++17', '-O2', '-shared', '-fPIC', source, '-o', part])
+        os.replace(part, path)
+    lib = ctypes.CDLL(path)
+    lib.canvas.restype = ctypes.c_void_p
+    return lib
+
+
+LIB = None
+
+
+def srgb(c):
+    c = np.maximum(np.asarray(c, float), 0)
+    return np.where(c <= 0.0031308, c * 12.92, 1.055 * c ** (1 / 2.4) - 0.055)
+
+
+def quat(q):
+    x, y, z, w = q
+    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+
+
+class Gltf:
+    def __init__(self, path):
+        d = open(path, 'rb').read()
+        n = struct.unpack('<I', d[12:16])[0]
+        self.json = json.loads(d[20:20 + n])
+        self.bin = d[28 + n:]
+        self.nodes = self.json['nodes']
+        self.cache = {}
+        self.pictures = {}
+        self.parents = {c: i for i, n in enumerate(self.nodes) for c in n.get('children', [])}
+
+    def accessor(self, i):
+        if i not in self.cache:
+            a = self.json['accessors'][i]
+            v = self.json['bufferViews'][a['bufferView']]
+            kind = {5126: '<f4', 5125: '<u4', 5123: '<u2'}[a['componentType']]
+            n = {'SCALAR': 1, 'VEC2': 2, 'VEC3': 3, 'VEC4': 4}[a['type']]
+            self.cache[i] = np.frombuffer(self.bin, kind, a['count'] * n, v['byteOffset']).reshape(a['count'], n)
+        return self.cache[i]
+
+    def picture(self, i):
+        if i not in self.pictures:
+            v = self.json['bufferViews'][self.json['images'][i]['bufferView']]
+            im = Image.open(io.BytesIO(self.bin[v['byteOffset']:v['byteOffset'] + v['byteLength']]))
+            self.pictures[i] = np.ascontiguousarray(np.asarray(im))
+        return self.pictures[i]
+
+    def poses(self, time):
+        local = [dict(translation=np.array(n.get('translation', [0, 0, 0]), float), rotation=np.array(n.get('rotation', [0, 0, 0, 1]), float),
+                      scale=np.array(n.get('scale', [1, 1, 1]), float), weights=None) for n in self.nodes]
+        for a in self.json.get('animations', []):
+            for c in a['channels']:
+                s = a['samplers'][c['sampler']]
+                t = self.accessor(s['input'])[:, 0]
+                v = self.accessor(s['output']).astype(float)
+                path = c['target']['path']
+                if path == 'weights':
+                    v = v.reshape(len(t), -1)
+                i = int(np.clip(np.searchsorted(t, time, 'right') - 1, 0, len(t) - 1))
+                f = 0 if i + 1 >= len(t) or time <= t[0] else (time - t[i]) / (t[i + 1] - t[i])
+                p = v[i]
+                if f > 0 and s.get('interpolation') != 'STEP':
+                    q = v[i + 1]
+                    if path == 'rotation':
+                        q = -q if p @ q < 0 else q
+                    p = p * (1 - f) + q * f
+                    if path == 'rotation':
+                        p = p / np.linalg.norm(p)
+                local[c['target']['node']][path] = p
+        world = {}
+
+        def matrix(i):
+            if i not in world:
+                m = np.eye(4)
+                m[:3, :3] = quat(local[i]['rotation']) * local[i]['scale']
+                m[:3, 3] = local[i]['translation']
+                world[i] = matrix(self.parents[i]) @ m if i in self.parents else m
+            return world[i]
+        return [matrix(i) for i in range(len(self.nodes))], [l['weights'] for l in local]
+
+
+def material(g, m, keep):
+    out = Material()
+    pbr = m.get('pbrMetallicRoughness', {})
+    colour = pbr.get('baseColorFactor', [1, 1, 1, 1])
+    out.colour[:] = list(srgb(colour[:3])) + [colour[3]]
+    out.glow[:] = list(srgb(m.get('emissiveFactor', [0, 0, 0])))
+    out.roughness = pbr.get('roughnessFactor', 1)
+    ext = m.get('extensions', {})
+    if ext.get('KHR_materials_specular', {}).get('specularFactor', 1) > 0:
+        ior = ext.get('KHR_materials_ior', {}).get('ior', 1.5)
+        n = 2 / max(out.roughness, 0.01) ** 4 - 2
+        out.highlight = ((ior - 1) / (ior + 1)) ** 2 * (n + 2) / 8
+    out.reflection = ext.get('KHR_materials_clearcoat', {}).get('clearcoatFactor', 0)
+    out.blend = m.get('alphaMode') == 'BLEND'
+    out.twoSided = m.get('doubleSided', False)
+
+    def texture(ref):
+        t = Texture()
+        if ref:
+            tex = g.json['textures'][ref['index']]
+            s = g.json['samplers'][tex['sampler']]
+            p = g.picture(tex['source'])
+            keep.append(p)
+            t.height, t.width, t.channels = p.shape
+            t.wrapS, t.wrapT, t.data = s['wrapS'], s['wrapT'], p.ctypes.data
+        return t
+    out.base, out.rough = texture(pbr.get('baseColorTexture')), texture(pbr.get('metallicRoughnessTexture'))
+    out.normal, out.emissive = texture(m.get('normalTexture')), texture(m.get('emissiveTexture'))
+    return out
+
+
+def render(g, size, time=0.0, camera=None, samples=3, lit=True):
+    """An RGBA array (0..1, not premultiplied) of size (width, height)."""
+    global LIB
+    LIB = LIB or raster()
+    world, weights = g.poses(time)
+    cams = [i for i, n in enumerate(g.nodes) if 'camera' in n]
+    def wanted(i):
+        c = g.json['cameras'][g.nodes[i]['camera']]
+        return c.get('name') == camera if camera else c.get('extras', {}).get('active', False)
+    view = next((i for i in cams if wanted(i)), None)
+    if view is None:
+        raise SystemExit('no such camera: %s' % camera)
+    cam = g.json['cameras'][g.nodes[view]['camera']]
+    frame = world[view].copy()
+    frame[:3, :3] /= np.linalg.norm(frame[:3, :3], axis=0)
+    look = np.linalg.inv(frame)
+    w, h = size[0] * samples, size[1] * samples
+    ortho = cam['type'] == 'orthographic'
+    half = cam['orthographic']['ymag'] if ortho else math.tan(cam['perspective']['yfov'] / 2)
+    extras = g.json['scenes'][0].get('extras', {}).get('rayDream', {})
+    lighting = Lighting()
+    lighting.orthographic = ortho
+    lighting.ambient[:] = [0.8 * v for v in extras.get('ambient', [0, 0, 0])]
+    lighting.environment[:] = extras.get('background', [0, 0, 0])
+    lights = g.json.get('extensions', {}).get('KHR_lights_punctual', {}).get('lights', [])
+    for i, n in enumerate(g.nodes):
+        ref = n.get('extensions', {}).get('KHR_lights_punctual')
+        if not ref or lighting.count >= 16 or not lit:
+            continue
+        l, m = lights[ref['light']], look @ world[i]
+        out = lighting.lights[lighting.count]
+        direction = -m[:3, 2] / np.linalg.norm(m[:3, 2])
+        out.direction[:] = list(direction)
+        out.cosOuter = out.cosInner = -2
+        strength = l['intensity'] / math.pi
+        if l['type'] == 'directional':
+            out.position[:] = list(-direction) + [0]
+        else:
+            out.position[:] = list(m[:3, 3]) + [1]
+            strength /= max(l.get('extras', {}).get('distance', 1) ** 2, 1e-9)
+            if l['type'] == 'spot':
+                out.cosInner, out.cosOuter = math.cos(l['spot']['innerConeAngle']), math.cos(l['spot']['outerConeAngle'])
+        out.colour[:] = list(srgb(np.array(l['color']) * strength))
+        lighting.count += 1
+    if not lit:
+        lighting.ambient[:] = [1, 1, 1]
+    keep, materials = [], {}
+    canvas = ctypes.c_void_p(LIB.canvas(w, h))
+    pointer = lambda a: a.ctypes.data_as(ctypes.c_void_p)
+    for i, n in enumerate(g.nodes):
+        if 'mesh' not in n:
+            continue
+        m = look @ world[i]
+        det = np.linalg.det(m[:3, :3])
+        if abs(det) < 1e-15:
+            continue
+        for p in g.json['meshes'][n['mesh']]['primitives']:
+            pos = g.accessor(p['attributes']['POSITION']).astype(float)
+            nor = g.accessor(p['attributes']['NORMAL']).astype(float)
+            if weights[i] is not None:
+                for q, t in zip(weights[i], p.get('targets', [])):
+                    if q:
+                        pos = pos + q * g.accessor(t['POSITION'])
+                        nor = nor + q * g.accessor(t['NORMAL'])
+            eye = (pos @ m[:3, :3].T + m[:3, 3]).astype(np.float32)
+            normals = (nor @ np.linalg.inv(m[:3, :3])).astype(np.float32)
+            length = np.linalg.norm(normals, axis=1, keepdims=True)
+            normals = normals / np.maximum(length, 1e-20)
+            depth = -eye[:, 2]
+            k = np.ones_like(depth) if ortho else np.maximum(depth, 1e-6)
+            screen = np.empty((len(eye), 4), np.float32)
+            screen[:, 0] = w / 2 + eye[:, 0] / k / half * h / 2
+            screen[:, 1] = h / 2 - eye[:, 1] / k / half * h / 2
+            screen[:, 2] = depth if ortho else -1 / k
+            screen[:, 3] = 1 if ortho else np.where(depth > 1e-3, depth, 0)
+            index = g.accessor(p['indices']).astype(np.uint32)[:, 0]
+            if det < 0:
+                index = index.reshape(-1, 3)[:, ::-1]
+            index = np.ascontiguousarray(index)
+            uv = np.ascontiguousarray(g.accessor(p['attributes']['TEXCOORD_0'])) if 'TEXCOORD_0' in p['attributes'] else None
+            if p['material'] not in materials:
+                materials[p['material']] = material(g, g.json['materials'][p['material']], keep)
+            LIB.draw(canvas, pointer(screen), pointer(eye), pointer(np.ascontiguousarray(normals, np.float32)), pointer(uv) if uv is not None else None,
+                     pointer(index), index.size // 3, ctypes.byref(materials[p['material']]), ctypes.byref(lighting))
+    out = np.empty((h, w, 4), np.float32)
+    LIB.resolve(canvas, pointer(out))
+    out = out.reshape(size[1], samples, size[0], samples, 4).mean((1, 3))
+    a = out[..., 3:]
+    return np.concatenate([np.divide(out[..., :3], a, out=np.zeros_like(out[..., :3]), where=a > 0), a], -1)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('scene'), p.add_argument('out')
+    p.add_argument('--time', type=float, default=0)
+    p.add_argument('--camera')
+    p.add_argument('--size', default='640x480')
+    p.add_argument('--samples', type=int, default=3)
+    a = p.parse_args()
+    im = render(Gltf(a.scene), tuple(map(int, a.size.split('x'))), a.time, a.camera, a.samples)
+    Image.fromarray((np.clip(im, 0, 1) * 255 + 0.5).astype(np.uint8)).save(a.out)
+
+
+if __name__ == '__main__':
+    main()
