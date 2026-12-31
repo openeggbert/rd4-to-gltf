@@ -1,0 +1,663 @@
+// One node a MAX node, with the same transformations. What only moves the object and not the
+// node's children (the "object offset") is put into the mesh. Shapes that change with the time
+// - bent bodies, mostly - become morph targets.
+#include "MaxConverter.hpp"
+
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <numeric>
+#include <set>
+
+#include "Animation.hpp"
+#include "MaxGeometry.hpp"
+#include "Picture.hpp"
+
+namespace rd4 {
+namespace {
+
+namespace fs = std::filesystem;
+using max::Body;
+using max::Material;
+using max::Node;
+using max::Object;
+
+std::string lower(std::string s) {
+    for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+// The names of the picture files that a map refers to, without their directories.
+void pictureNames(const max::File& file, const Object& o, std::vector<std::string>& out, int depth = 0) {
+    std::function<void(const max::Chunk&)> look = [&](const max::Chunk& c) {
+        if (c.type == 0x1230 && c.children.empty()) {
+            std::string path = c.text();
+            out.push_back(path.substr(path.find_last_of("\\/") == std::string::npos ? 0 : path.find_last_of("\\/") + 1));
+        }
+        for (auto& k : c.children) look(k);
+    };
+    look(*o.chunk);
+    if (depth < 1)
+        for (auto& [slot, r] : o.references)
+            if (auto* next = file.object(r); next && next->id.super == max::kParamBlock2) pictureNames(file, *next, out, depth + 1);
+}
+
+class MaxConverter : AnimationWriter {
+public:
+    MaxConverter(const max::Scene& scene, const std::string& directory, const ConvertOptions& options, GltfDocument& doc)
+        : AnimationWriter(doc, max::kTicksPerSecond), scene_(scene), opt_(options), directory_(directory),
+          geometry_(scene, [this](const std::string& w) { warn(w); }) {}
+
+    ConvertReport run() {
+        rest_ = opt_.time >= 0 ? opt_.time * ticks_ : scene_.begin;
+        from_ = scene_.begin, to_ = opt_.animations ? std::max(scene_.end, from_) : from_;
+        Json& asset = doc_.root["asset"];
+        asset["version"] = "2.0";
+        asset["generator"] = "rd4-to-gltf";
+        std::string name = opt_.name.empty() ? "scene" : opt_.name;
+        Json root = Json::object();
+        root["name"] = name;
+        double h = std::sqrt(0.5);
+        if (!opt_.zUp) root["rotation"] = Quat{h, -h, 0, 0};
+        if (opt_.scale != 1) root["scale"] = V3{opt_.scale, opt_.scale, opt_.scale};
+        size_t index = doc_.root["nodes"].push(std::move(root));
+        Json s = Json::object();
+        s["name"] = name;
+        s["nodes"] = Json::array({index});
+        environment(s);
+        doc_.root["scene"] = 0;
+        doc_.root["scenes"] = Json::array({s});
+        Json children = Json::array();
+        for (auto& n : scene_.nodes)
+            if (n.parent < 0)
+                if (auto c = node(n)) children.push(*c);
+        if (children.size()) doc_.root["nodes"][index]["children"] = std::move(children);
+        if (animation_.find("channels")) {
+            animation_["name"] = name;
+            doc_.root["animations"] = Json::array({animation_});
+            report_.channels = animation_.find("channels")->size();
+            report_.seconds = (to_ - from_) / ticks_;
+        }
+        auto count = [&](const char* k) { return doc_.root.find(k) ? doc_.root.find(k)->size() : 0; };
+        report_.nodes = count("nodes"), report_.meshes = count("meshes"), report_.materials = count("materials");
+        report_.textures = count("images");
+        if (!report_.meshes) warn("the scene shows no geometry");
+        return std::move(report_);
+    }
+
+private:
+    void warn(const std::string& text) {
+        if (warned_.insert(text).second) report_.warnings.push_back(text);
+    }
+    double step() const { return ticks_ / std::max(opt_.samplesPerSecond, 0.1); }
+
+    void environment(Json& s) {
+        Json& e = s["extras"]["studioMax"];
+        e["ambient"] = scene_.ambient;
+        e["backdrop"] = scene_.background;
+        e["environment"] = V3{};
+    }
+
+    // ---- nodes --------------------------------------------------------------------------------
+
+    std::optional<size_t> node(const Node& n) {
+        Json children = Json::array();
+        for (int c : n.children)
+            if (auto i = node(scene_.nodes[size_t(c)])) children.push(*i);
+        std::vector<double> keys;
+        scene_.keyTimes(n, keys);
+        auto rest = scene_.frame(n, rest_);
+        // A stretch along turned axes needs a second node that turns back.
+        bool turned = std::abs(std::abs(rest.stretch.axes.w) - 1) > 1e-6 && !(rest.stretch.scale.x == rest.stretch.scale.y && rest.stretch.scale.x == rest.stretch.scale.z);
+        auto pose = [&](double t) {
+            auto f = scene_.frame(n, t);
+            return Pose{f.position, turned ? toQuat(toMatrix(f.rotation) * toMatrix(f.stretch.axes)) : f.rotation, f.stretch.scale};
+        };
+        Json j = Json::object();
+        j["name"] = n.name.empty() ? std::string("node") : n.name;
+        Json inside = Json::object();
+        bool shows = false;
+        if (n.geometry && max::Geometry::renders(scene_.file, *n.geometry)) {
+            std::vector<double> morphs;
+            if (auto m = mesh(n, morphs)) {
+                inside["mesh"] = *m, shows = true;
+                morphs_ = std::move(morphs);
+            }
+        }
+        auto weights = std::exchange(morphs_, {});
+        const Object* o = n.geometry;
+        for (int i = 0; o && o->derived && i < 50; ++i) o = o->references.empty() ? nullptr : scene_.file.object(o->references.rbegin()->second);
+        bool looks = false;
+        if (o && o->id.super == max::kCamera && opt_.cameras) camera(n, *o, inside), looks = true;
+        if (o && o->id.super == max::kLight && opt_.lights) looks = light(n, *o, inside) || looks;
+        if (!shows && !looks && !children.size()) return std::nullopt;
+
+        Pose p = pose(rest_);
+        if (looks) p.scale = {1, 1, 1};
+        place(j, p);
+        size_t index;
+        size_t holder;
+        if (turned && !looks) {
+            Quat u = rest.stretch.axes;
+            inside["name"] = n.name + " stretch";
+            inside["rotation"] = Quat{u.w, -u.x, -u.y, -u.z};
+            if (children.size()) inside["children"] = std::move(children);
+            holder = doc_.root["nodes"].push(std::move(inside));
+            j["children"] = Json::array({holder});
+            index = doc_.root["nodes"].push(std::move(j));
+        } else {
+            for (const char* key : {"mesh", "camera", "extensions"})
+                if (auto* v = inside.find(key)) j[key] = *v;
+            if (children.size()) j["children"] = std::move(children);
+            index = holder = doc_.root["nodes"].push(std::move(j));
+        }
+        if (!keys.empty()) poseAnimation(index, sampleTimes(keys, step()), [&](double t) {
+            Pose q = pose(t);
+            if (looks) q.scale = {1, 1, 1};
+            return q;
+        });
+        if (!weights.empty()) morphAnimation(holder, weights);
+        return index;
+    }
+
+    void camera(const Node& n, const Object& o, Json& out) {
+        max::Parameters p(scene_.controls, scene_.file.reference(o, 0));
+        double aspect = scene_.width * scene_.pixelAspect / scene_.height;
+        // MAX's angle is the one across the picture.
+        auto angle = [&](double t) { return 2 * std::atan(std::tan(std::clamp(p.number(0, t, kPi / 4), 0.001, 3.1) / 2) / aspect); };
+        Json c = Json::object();
+        c["name"] = n.name;
+        c["type"] = "perspective";
+        Json& v = c["perspective"];
+        v["aspectRatio"] = aspect, v["yfov"] = angle(rest_), v["znear"] = 1.0, v["zfar"] = 100000.0;
+        size_t index = doc_.root["cameras"].push(std::move(c));
+        out["camera"] = index;
+        std::vector<double> keys;
+        p.keyTimes(keys);
+        if (!keys.empty())
+            pointerAnimation("/cameras/" + std::to_string(index) + "/perspective/yfov", sampleTimes(keys, step()),
+                             [&](double t) { return Numbers{angle(t)}; }, 1e-4);
+    }
+
+    bool light(const Node& n, const Object& o, Json& out) {
+        enum : uint32_t { kOmni = 0x1011, kTargetSpot = 0x1012, kDirectional = 0x1013, kFreeSpot = 0x1014, kTargetDirectional = 0x1015 };
+        max::Parameters p(scene_.controls, scene_.file.reference(o, 0));
+        const max::Chunk* on = o.child(0x2580);
+        if (on && !on->bytes.get<uint16_t>(0)) return false;
+        auto colour = [&](double t) { return p.colour(0, t, {1, 1, 1}) * p.number(1, t, 1); };
+        auto brightest = [](V3 c) { return std::max({c.x, c.y, c.z}); };
+        V3 c = linear(colour(rest_));
+        double strongest = brightest(c), perStrength = kPi;
+        if (strongest <= 0) return false;         // MAX's lights can take light away; glTF's cannot
+        Json j = Json::object();
+        j["name"] = n.name;
+        j["color"] = c * (1 / strongest);
+        double distance = std::max(length(scene_.world(n, rest_).translation - centre()), 1e-3);
+        Json& original = j["extras"]["studioMax"];
+        const max::Chunk* shadow = o.child(0x2570);
+        original["shadow"] = !shadow || shadow->bytes.get<uint16_t>(0) ? 1.0 : 0.0;
+        if (o.id.a == kDirectional || o.id.a == kTargetDirectional) {
+            j["type"] = "directional";
+        } else {
+            // MAX's lights do not fade with the distance: the strength is the one at the scene.
+            original["distance"] = distance, perStrength *= distance * distance;
+            j["type"] = o.id.a == kOmni ? "point" : "spot";
+            if (o.id.a != kOmni) {
+                // The angles of the hot spot and of the edge; R1 has fewer numbers before them.
+                int first = p.size() > 11 ? 4 : 2;
+                double outer = std::clamp(p.number(first + 1, rest_, 45) / 2 * kPi / 180, 0.01, kPi / 2 - 0.001);
+                j["spot"]["innerConeAngle"] = std::clamp(p.number(first, rest_, 43) / 2 * kPi / 180, 0.0, outer - 0.001);
+                j["spot"]["outerConeAngle"] = outer;
+            }
+        }
+        j["intensity"] = strongest * perStrength;
+        doc_.useExtension("KHR_lights_punctual");
+        out["extensions"]["KHR_lights_punctual"]["light"] = doc_.root["extensions"]["KHR_lights_punctual"]["lights"].push(std::move(j));
+        return true;
+    }
+
+    V3 centre() {
+        if (centre_) return *centre_;
+        V3 sum;
+        int count = 0;
+        for (auto& n : scene_.nodes)
+            if (n.geometry && max::Geometry::renders(scene_.file, *n.geometry)) sum += scene_.world(n, rest_).translation, ++count;
+        centre_ = count ? sum * (1.0 / count) : V3{};
+        return *centre_;
+    }
+
+    // ---- meshes -------------------------------------------------------------------------------
+
+    // The vertices of a body: its corners, put together where point, smoothing, coordinates and
+    // material are the same.
+    struct Surface {
+        struct Vertex {
+            uint32_t point, normal;
+            V3 map;
+        };
+        std::vector<Vertex> vertices;
+        std::map<uint16_t, std::vector<uint32_t>> indices;       // by material
+        std::vector<std::array<uint32_t, 3>> faceNormals;        // the normal of each corner of each face
+        size_t normals = 0;
+    };
+
+    static Surface surface(const Body& b) {
+        Surface s;
+        // At each point the faces that are linked by common smoothing bits share a normal.
+        std::vector<std::vector<uint32_t>> around(b.points.size());
+        for (uint32_t f = 0; f < b.faces.size(); ++f)
+            for (uint32_t k = 0; k < 3; ++k) around[b.faces[f].v[k]].push_back(f * 3 + k);
+        s.faceNormals.resize(b.faces.size());
+        for (auto& corners : around) {
+            std::vector<std::pair<uint32_t, uint32_t>> groups;   // bits, normal
+            for (uint32_t c : corners) {
+                uint32_t bits = b.faces[c / 3].smoothing, id = uint32_t(s.normals);
+                bool found = false;
+                for (auto& g : groups)
+                    if (g.first & bits) {
+                        if (!found) id = g.second, found = true, g.first |= bits;
+                        else {                                    // the corner links two groups
+                            for (uint32_t d : corners)
+                                if (s.faceNormals[d / 3][d % 3] == g.second && d < c) s.faceNormals[d / 3][d % 3] = id;
+                            for (auto& e : groups)
+                                if (e.second == id) e.first |= g.first;
+                            g.first = 0;
+                        }
+                    }
+                if (!found) groups.push_back({bits, id}), ++s.normals;
+                s.faceNormals[c / 3][c % 3] = id;
+            }
+        }
+        std::map<std::tuple<uint32_t, uint32_t, uint16_t, int64_t, int64_t>, uint32_t> made;
+        for (uint32_t f = 0; f < b.faces.size(); ++f)
+            for (uint32_t k = 0; k < 3; ++k) {
+                auto& face = b.faces[f];
+                V3 m = b.mapped ? face.map[k] : V3{};
+                auto key = std::tuple(face.v[k], s.faceNormals[f][k], face.material, std::llround(m.x * 1e6), std::llround(m.y * 1e6));
+                auto [it, fresh] = made.emplace(key, uint32_t(s.vertices.size()));
+                if (fresh) s.vertices.push_back({face.v[k], s.faceNormals[f][k], m});
+                s.indices[face.material].push_back(it->second);
+            }
+        return s;
+    }
+
+    static std::vector<V3> normals(const Body& b, const Surface& s) {
+        std::vector<V3> n(s.normals);
+        for (size_t f = 0; f < b.faces.size(); ++f) {
+            auto& v = b.faces[f].v;
+            V3 across = cross(b.points[v[1]] - b.points[v[0]], b.points[v[2]] - b.points[v[0]]);
+            for (size_t k = 0; k < 3; ++k) n[s.faceNormals[f][k]] += across;
+        }
+        for (V3& v : n) v = normalized(v);
+        return n;
+    }
+
+    // The node's object at a time, with its offset from the node.
+    Body body(const Node& n, double t) const {
+        Body b;
+        b.append(geometry_.evaluate(*n.geometry, t), n.offset);
+        std::erase_if(b.faces, [&](const Body::Face& f) { return f.v[0] == f.v[1] || f.v[1] == f.v[2] || f.v[0] == f.v[2]; });
+        return b;
+    }
+
+    std::optional<size_t> mesh(const Node& n, std::vector<double>& morphs) {
+        std::vector<double> keys;
+        geometry_.keyTimes(*n.geometry, keys);
+        bool moves = !keys.empty() && to_ > from_;
+        std::string id = std::to_string(n.geometry - scene_.file.objects().data()) + '/' + (n.material ? std::to_string(n.material - scene_.file.objects().data()) : "");
+        for (int i = 0; i < 4; ++i)
+            for (int k = 0; k < 3; ++k) id += ',' + std::to_string(i < 3 ? n.offset.linear.m[i][k] : n.offset.translation[k]);
+        if (auto it = meshes_.find(id); it != meshes_.end()) {
+            morphs = morphTimes_[id];
+            return it->second;
+        }
+        Body b = body(n, moves ? from_ : rest_);
+        if (b.faces.empty()) {
+            warn("\"" + n.name + "\" has no surface");
+            return std::nullopt;
+        }
+        Surface s = surface(b);
+        std::vector<std::pair<std::vector<V3>, std::vector<V3>>> targets;
+        if (moves) targets = morphTargets(n, b, s, keys, morphs);
+
+        std::vector<V3> normal = normals(b, s);
+        // The body is closed when each edge has a neighbour in the other direction.
+        std::set<std::pair<uint32_t, uint32_t>> edges;
+        for (auto& f : b.faces)
+            for (size_t k = 0; k < 3; ++k) edges.insert({f.v[k], f.v[(k + 1) % 3]});
+        bool closed = std::all_of(edges.begin(), edges.end(), [&](auto& e) { return edges.count({e.second, e.first}) > 0; });
+
+        Json primitives = Json::array();
+        for (auto& [part, indices] : s.indices) {
+            std::vector<int64_t> index(s.vertices.size(), -1);
+            std::vector<uint32_t> order, own;
+            for (uint32_t v : indices) {
+                if (index[v] < 0) index[v] = int64_t(order.size()), order.push_back(v);
+                own.push_back(uint32_t(index[v]));
+            }
+            auto put = [&](const std::function<V3(const Surface::Vertex&)>& value, bool bounds) {
+                std::vector<float> f;
+                for (uint32_t v : order) {
+                    V3 x = value(s.vertices[v]);
+                    f.insert(f.end(), {float(x.x), float(x.y), float(x.z)});
+                }
+                return doc_.addFloats(std::move(f), 3, true, bounds);
+            };
+            Json primitive = Json::object();
+            Json& attributes = primitive["attributes"];
+            attributes["POSITION"] = put([&](auto& v) { return b.points[v.point]; }, true);
+            attributes["NORMAL"] = put([&](auto& v) { return normal[v.normal]; }, false);
+            Covering cover = covering(n.material, part, b.mapped, closed);
+            for (size_t set = 0; set < cover.coordinates.size(); ++set) {
+                std::vector<float> uv;
+                for (uint32_t v : order) {
+                    V2 q = cover.coordinates[set].apply(s.vertices[v].map);
+                    uv.push_back(float(q.x)), uv.push_back(float(1 - q.y));
+                }
+                attributes["TEXCOORD_" + std::to_string(set)] = doc_.addFloats(std::move(uv), 2, true, false);
+            }
+            primitive["indices"] = doc_.addIndices(own, order.size());
+            primitive["material"] = cover.material;
+            for (auto& [points, turned] : targets) {
+                Json t = Json::object();
+                t["POSITION"] = put([&](auto& v) { return points[v.point] - b.points[v.point]; }, true);
+                t["NORMAL"] = put([&](auto& v) { return turned[v.normal] - normal[v.normal]; }, false);
+                primitive["targets"].push(std::move(t));
+            }
+            report_.triangles += own.size() / 3;
+            primitives.push(std::move(primitive));
+        }
+        Json m = Json::object();
+        m["name"] = n.name;
+        m["primitives"] = std::move(primitives);
+        if (!targets.empty()) {
+            Json w = Json::array();
+            for (size_t i = 0; i < targets.size(); ++i) w.push(0.0);
+            m["weights"] = std::move(w);
+        }
+        morphTimes_[id] = morphs;
+        return meshes_[id] = doc_.root["meshes"].push(std::move(m));
+    }
+
+    // The shapes between which straight lines come close enough to the real movement.
+    std::vector<std::pair<std::vector<V3>, std::vector<V3>>> morphTargets(const Node& n, const Body& base, const Surface& s,
+                                                                         const std::vector<double>& keys, std::vector<double>& morphs) {
+        auto times = sampleTimes(keys, step());
+        std::vector<Body> bodies;
+        for (double t : times) {
+            bodies.push_back(body(n, t));
+            if (bodies.back().points.size() != base.points.size() || bodies.back().faces.size() != base.faces.size()) {
+                warn("the shape of \"" + n.name + "\" changes its points, so it stands still");
+                return {};
+            }
+        }
+        V3 low = base.points[0], high = low;
+        for (auto& p : base.points)
+            for (int i = 0; i < 3; ++i) low[i] = std::min(low[i], p[i]), high[i] = std::max(high[i], p[i]);
+        double tolerance = 0.004 * length(high - low);
+        auto apart = [&](size_t a, size_t b, size_t m, double f) {
+            double worst = 0;
+            for (size_t i = 0; i < base.points.size(); ++i)
+                worst = std::max(worst, length(lerp(bodies[a].points[i], bodies[b].points[i], f) - bodies[m].points[i]));
+            return worst;
+        };
+        std::vector<size_t> kept{0};
+        for (size_t a = 0; a + 1 < times.size();) {
+            size_t b = a + 1;
+            auto fits = [&](size_t end) {
+                for (size_t m = a + 1; m < end; ++m)
+                    if (apart(a, end, m, (times[m] - times[a]) / (times[end] - times[a])) > tolerance) return false;
+                return true;
+            };
+            while (b + 1 < times.size() && fits(b + 1)) ++b;
+            kept.push_back(a = b);
+        }
+        if (std::all_of(kept.begin(), kept.end(), [&](size_t k) { return apart(0, 0, k, 0) < 0.02 * tolerance; })) return {};
+        std::vector<std::pair<std::vector<V3>, std::vector<V3>>> out;
+        for (size_t k : kept) {
+            morphs.push_back(times[k]);
+            if (k) out.push_back({bodies[k].points, normals(bodies[k], s)});
+        }
+        return out;
+    }
+
+    void morphAnimation(size_t node, const std::vector<double>& keys) {
+        // One weight a key after the first; two of them share each moment.
+        std::vector<float> in, out;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            in.push_back(float((keys[i] - from_) / ticks_));
+            for (size_t k = 1; k < keys.size(); ++k) out.push_back(k == i ? 1.f : 0.f);
+        }
+        Json s = Json::object();
+        s["input"] = doc_.addFloats(in, 1, false, true);
+        s["output"] = doc_.addFloats(out, 1, false, false);
+        Json c = Json::object();
+        c["sampler"] = animation_["samplers"].push(std::move(s));
+        c["target"]["node"] = node;
+        c["target"]["path"] = "weights";
+        animation_["channels"].push(std::move(c));
+    }
+
+    // ---- materials ----------------------------------------------------------------------------
+
+    // Where a picture lies: MAX moves, scales and turns the coordinates about the middle.
+    struct Tiling {
+        V2 offset, scale{1, 1};
+        double turn = 0;
+        bool wrapU = true, wrapV = true, mirrorU = false, mirrorV = false;
+        V2 apply(V3 m) const {
+            double u = (m.x - offset.x - 0.5) * scale.x, v = (m.y - offset.y - 0.5) * scale.y;
+            return {u * std::cos(turn) - v * std::sin(turn) + 0.5, u * std::sin(turn) + v * std::cos(turn) + 0.5};
+        }
+        bool same(const Tiling& o) const { return offset == o.offset && scale == o.scale && turn == o.turn; }
+    };
+    struct Covering {
+        size_t material = 0;
+        std::vector<Tiling> coordinates;
+    };
+
+    Tiling tiling(const Object& map) const {
+        Tiling t;
+        const Object* uv = scene_.file.reference(map, 0);
+        if (!uv || uv->id.super != 0xc20) return t;
+        max::Parameters p(scene_.controls, scene_.file.reference(*uv, 0));
+        t.offset = {p.number(0, rest_), p.number(1, rest_)};
+        t.scale = {p.number(2, rest_, 1), p.number(3, rest_, 1)};
+        t.turn = p.number(p.size() > 11 ? 6 : 4, rest_);       // R1 has one angle, later versions three
+        if (auto* f = uv->child(0x9002)) {
+            uint32_t flags = f->bytes.get<uint32_t>(0);
+            t.wrapU = flags & 1, t.wrapV = flags & 2, t.mirrorU = flags & 4, t.mirrorV = flags & 8;
+        }
+        return t;
+    }
+
+    // The file of a picture, by its name: as the scene spells it, or converted to another format.
+    std::string findPicture(const std::string& name) {
+        if (auto it = opt_.textureFiles.find(name); it != opt_.textureFiles.end()) return it->second;
+        if (pictures_.empty()) {
+            pictures_[""] = "";
+            std::vector<fs::path> places;
+            for (auto& d : opt_.textureDirectories) places.push_back(d);
+            std::error_code ec;
+            fs::path here = fs::absolute(directory_.empty() ? "." : directory_, ec);
+            places.push_back(here), places.push_back(here.parent_path());
+            std::vector<fs::path> found;
+            for (size_t i = 0; i < places.size(); ++i) {
+                bool own = i >= opt_.textureDirectories.size();
+                if (own) {
+                    std::vector<fs::path> beside;        // the neighbours too, but not all below them
+                    for (auto& e : fs::directory_iterator(places[i], ec)) {
+                        if (e.is_regular_file(ec)) found.push_back(e.path());
+                        else if (e.is_directory(ec)) beside.push_back(e.path());
+                    }
+                    std::sort(beside.begin(), beside.end());
+                    for (auto& d : beside)
+                        for (auto& e : fs::directory_iterator(d, ec))
+                            if (e.is_regular_file(ec)) found.push_back(e.path());
+                } else {
+                    for (auto& e : fs::recursive_directory_iterator(places[i], fs::directory_options::skip_permission_denied, ec))
+                        if (e.is_regular_file(ec)) found.push_back(e.path());
+                }
+            }
+            for (auto& f : found) pictures_.emplace(lower(f.filename().string()), f.string());
+        }
+        if (auto it = pictures_.find(lower(name)); it != pictures_.end()) return it->second;
+        std::string stem = lower(fs::path(name).stem().string());
+        for (const char* other : {".tif", ".png", ".jpg", ".bmp", ".tga", ".jpeg"})
+            if (auto it = pictures_.find(stem + other); it != pictures_.end()) {
+                warn("the picture \"" + name + "\" is missing, \"" + fs::path(it->second).filename().string() + "\" takes its place");
+                return it->second;
+            }
+        return "";
+    }
+
+    static std::vector<uint8_t> load(const std::string& path) {
+        std::ifstream in(path, std::ios::binary);
+        return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    }
+
+    size_t texture(const std::vector<uint8_t>& file, const std::string& name, const Tiling& t) {
+        size_t image = doc_.addImage(file, name);
+        auto wrap = [](bool on, bool mirror) { return mirror ? 33648 : on ? 10497 : 33071; };
+        auto key = std::tuple(image, wrap(t.wrapU, t.mirrorU), wrap(t.wrapV, t.mirrorV));
+        auto [it, fresh] = textures_.emplace(key, 0);
+        if (fresh) {
+            Json s = Json::object();
+            s["magFilter"] = 9729, s["minFilter"] = 9987;
+            s["wrapS"] = std::get<1>(key), s["wrapT"] = std::get<2>(key);
+            Json j = Json::object();
+            j["sampler"] = doc_.root["samplers"].push(std::move(s));
+            j["source"] = image;
+            it->second = doc_.root["textures"].push(std::move(j));
+        }
+        return it->second;
+    }
+
+    // The picture of a map over a plain colour; nothing when it cannot be shown.
+    std::optional<size_t> painted(const Object& map, V3 colour, double amount, Tiling& t) {
+        if (map.id.a != 0x240) {
+            warn("the map type \"" + map.className + "\" is not supported");
+            return std::nullopt;
+        }
+        std::vector<std::string> names;
+        pictureNames(scene_.file, map, names);
+        if (names.empty()) return std::nullopt;
+        std::string path = findPicture(names[0]);
+        if (path.empty()) {
+            warn("the picture \"" + names[0] + "\" is missing");
+            return std::nullopt;
+        }
+        t = tiling(map);
+        try {
+            auto file = load(path);
+            std::string name = fs::path(path).stem().string();
+            if (isJpeg(file) || isPng(file)) {            // as it is
+                if (amount < 0.999) warn("the picture \"" + names[0] + "\" covers its material fully");
+                return texture(file, name, t);
+            }
+            Image picture = readPicture(file), out(picture.width, picture.height, 3);
+            for (int y = 0; y < out.height; ++y)
+                for (int x = 0; x < out.width; ++x) {
+                    const uint8_t* p = picture.at(x, y);
+                    double cover = amount * (picture.channels == 4 ? p[3] / 255.0 : 1);
+                    // Beyond a picture that is not repeated the plain colour shows.
+                    if ((!t.wrapU && (x == 0 || x + 1 == out.width)) || (!t.wrapV && (y == 0 || y + 1 == out.height))) cover = 0;
+                    for (int c = 0; c < 3; ++c) {
+                        double under = std::clamp(colour[c], 0.0, 1.0) * 255;
+                        // Colours with transparency are stored multiplied by it.
+                        double over = picture.channels == 4 ? amount * p[c] + under * (1 - cover) : p[c] * cover + under * (1 - cover);
+                        if (cover == 0) over = under;
+                        out.at(x, y)[c] = uint8_t(std::lround(std::clamp(over, 0.0, 255.0)));
+                    }
+                }
+            return texture(encodePng(out), name, t);
+        } catch (const std::exception& e) {
+            warn("the picture \"" + names[0] + "\" was left out: " + e.what());
+            return std::nullopt;
+        }
+    }
+
+    Covering covering(const Object* object, uint16_t part, bool mapped, bool closed) {
+        // A multi/sub-object material: a material for each number.
+        if (object && object->id.a == 0x200 && object->id.super == max::kMaterial) {
+            std::vector<const Object*> inside;
+            for (auto& [slot, r] : object->references)
+                if (auto* o = scene_.file.object(r); o && o->id.super == max::kMaterial) inside.push_back(o);
+            object = inside.empty() ? nullptr : inside[part % inside.size()];
+        }
+        std::string id = (object ? std::to_string(object - scene_.file.objects().data()) : "none") + (mapped ? "|mapped" : "") + (closed ? "" : "|open");
+        if (auto it = coverings_.find(id); it != coverings_.end()) return it->second;
+        Covering out;
+        Material m;
+        if (object && object->id.super == max::kMaterial) m = max::readMaterial(scene_, *object, rest_);
+        Json j = Json::object();
+        j["name"] = m.name.empty() ? std::string("material") : m.name;
+        Json& pbr = j["pbrMetallicRoughness"];
+        std::optional<size_t> picture;
+        Tiling t;
+        auto& diffuse = m.maps[Material::Diffuse];
+        if (diffuse.texture && mapped) picture = painted(*diffuse.texture, m.diffuse, diffuse.amount, t);
+        else if (diffuse.texture) warn("the picture on \"" + m.name + "\" has no coordinates");
+        double lit = 1 - std::clamp(m.glow, 0.0, 1.0);
+        V3 factor = picture ? V3{linear(lit), linear(lit), linear(lit)} : linear(m.diffuse * lit);
+        if (picture) {
+            pbr["baseColorTexture"]["index"] = *picture;
+            out.coordinates.push_back(t);
+        }
+        double alpha = std::clamp(m.opacity, 0.0, 1.0);
+        pbr["baseColorFactor"] = Json::array({factor.x, factor.y, factor.z, alpha});
+        if (alpha < 0.999) j["alphaMode"] = "BLEND";
+        if (m.twoSided || !closed || alpha < 0.999) j["doubleSided"] = true;
+        V3 glow = m.glowColour ? linear(*m.glowColour) : picture ? V3{linear(m.glow), linear(m.glow), linear(m.glow)} : linear(m.diffuse * m.glow);
+        if (length(glow) > 1e-6) {
+            j["emissiveFactor"] = V3{std::min(glow.x, 1.0), std::min(glow.y, 1.0), std::min(glow.z, 1.0)};
+            if (picture && !m.glowColour) j["emissiveTexture"]["index"] = *picture;
+        }
+        // The highlight is a power of the cosine between the normal and the half vector.
+        double n = 4 * std::pow(2, 10 * std::clamp(m.glossiness, 0.0, 1.0));
+        double highlight = m.strength * std::max({m.specular.x, m.specular.y, m.specular.z});
+        auto& mirror = m.maps[Material::Reflection];
+        if (mirror.texture) warn("the reflections on \"" + m.name + "\" are left out");
+        pbr["metallicFactor"] = 0.0;
+        if (highlight > 0.004) {
+            double facing = std::clamp(2 * highlight * 8 / (n + 2), 0.005, 0.18), root = std::sqrt(facing);
+            pbr["roughnessFactor"] = std::pow(2 / (n + 2), 0.25);
+            j["extensions"]["KHR_materials_ior"]["ior"] = (1 + root) / (1 - root);
+            doc_.useExtension("KHR_materials_ior");
+        } else {
+            pbr["roughnessFactor"] = 1.0;
+            j["extensions"]["KHR_materials_specular"]["specularFactor"] = 0.0;
+            doc_.useExtension("KHR_materials_specular");
+        }
+        if (m.maps[Material::Bump].texture) warn("the bumps on \"" + m.name + "\" are left out");
+        Json& original = j["extras"]["studioMax"];
+        original["highlight"] = highlight;
+        original["shininess"] = n / 256;
+        original["reflection"] = 0.0;
+        out.material = doc_.root["materials"].push(std::move(j));
+        return coverings_[id] = out;
+    }
+
+    const max::Scene& scene_;
+    const ConvertOptions& opt_;
+    std::string directory_;
+    max::Geometry geometry_;
+    ConvertReport report_;
+    double rest_ = 0;
+    std::optional<V3> centre_;
+    std::set<std::string> warned_;
+    std::map<std::string, size_t> meshes_;
+    std::map<std::string, std::vector<double>> morphTimes_;
+    std::vector<double> morphs_;
+    std::map<std::string, Covering> coverings_;
+    std::map<std::string, std::string> pictures_;
+    std::map<std::tuple<size_t, int, int>, size_t> textures_;
+};
+
+}  // namespace
+
+ConvertReport convertMax(const max::Scene& scene, const std::string& directory, const ConvertOptions& options, GltfDocument& document) {
+    return MaxConverter(scene, directory, options, document).run();
+}
+
+}  // namespace rd4

@@ -134,6 +134,11 @@ class Gltf:
         return [matrix(i) for i in range(len(self.nodes))], [l['weights'] for l in local]
 
 
+def original(item):
+    extras = item.get('extras', {})
+    return extras.get('rayDream') or extras.get('studioMax') or {}
+
+
 def at(extras, time):
     """The original values at a time, for those with keys."""
     keys = dict(extras.get('keys', {}))
@@ -152,7 +157,7 @@ def material(g, m, keep, time):
     out.colour[:] = list(srgb(colour[:3])) + [colour[3]]
     out.glow[:] = list(srgb(m.get('emissiveFactor', [0, 0, 0])))
     out.roughness = pbr.get('roughnessFactor', 1)
-    own = at(m.get('extras', {}).get('rayDream', {}), time)
+    own = at(original(m), time)
     out.highlight = 2 * own.get('highlight', 0)
     out.reflection = own.get('reflection', 0)
     out.blend = m.get('alphaMode') == 'BLEND'
@@ -235,7 +240,7 @@ def render(g, size, time=0.0, camera=None, samples=3, lit=True, shadows=True, of
     w, h = size[0] * samples, size[1] * samples
     ortho = cam['type'] == 'orthographic'
     half = cam['orthographic']['ymag'] if ortho else math.tan(cam['perspective']['yfov'] / 2)
-    extras = at(g.json['scenes'][0].get('extras', {}).get('rayDream', {}), time)
+    extras = at(original(g.json['scenes'][0]), time)
     lighting = Lighting()
     lighting.orthographic = ortho
     lighting.ambient[:] = extras.get('ambient', [0, 0, 0])
@@ -255,11 +260,11 @@ def render(g, size, time=0.0, camera=None, samples=3, lit=True, shadows=True, of
             out.position[:] = list(-direction) + [0]
         else:
             out.position[:] = list(m[:3, 3]) + [1]
-            strength /= max(l.get('extras', {}).get('rayDream', {}).get('distance', 1) ** 2, 1e-9)
+            strength /= max(original(l).get('distance', 1) ** 2, 1e-9)
             if l['type'] == 'spot':
                 out.cosInner, out.cosOuter = math.cos(l['spot']['innerConeAngle']), math.cos(l['spot']['outerConeAngle'])
         out.colour[:] = list(srgb(np.array(l['color']) * strength))
-        out.shadow = l.get('extras', {}).get('rayDream', {}).get('shadow', 1)
+        out.shadow = original(l).get('shadow', 1)
         lighting.count += 1
     if not lit:
         lighting.ambient[:] = [1, 1, 1]

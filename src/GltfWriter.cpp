@@ -6,6 +6,7 @@
 #include <stdexcept>
 
 #include "Gltf.hpp"
+#include "Picture.hpp"
 
 namespace rd4 {
 
@@ -137,7 +138,7 @@ size_t GltfDocument::addImage(const std::vector<uint8_t>& png, const std::string
         if (i.png == png) return i.index;
     Json i = Json::object();
     if (!name.empty()) i["name"] = name;
-    i["mimeType"] = "image/png";
+    i["mimeType"] = isJpeg(png) ? "image/jpeg" : "image/png";
     size_t index = root["images"].push(std::move(i));
     images_.push_back({index, png});
     return index;
@@ -177,7 +178,7 @@ void GltfDocument::save(const std::string& path) {
         if (binary) {
             root["images"][i.index]["bufferView"] = addView(i.png.data(), i.png.size(), 0);
         } else {
-            std::string name = stem + "_" + std::to_string(i.index) + ".png";
+            std::string name = stem + "_" + std::to_string(i.index) + (isJpeg(i.png) ? ".jpg" : ".png");
             write(file.parent_path() / name, i.png.data(), i.png.size());
             root["images"][i.index]["uri"] = escaped(name);
         }

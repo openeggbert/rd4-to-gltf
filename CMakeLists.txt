@@ -20,8 +20,16 @@ add_library(rd4gltf STATIC
   src/FreeForm.cpp
   src/GltfWriter.cpp
   src/Image.cpp
+  src/MaxBoolean.cpp
+  src/MaxConverter.cpp
+  src/MaxFile.cpp
+  src/MaxGeometry.cpp
+  src/MaxPrimitives.cpp
+  src/MaxScene.cpp
+  src/MaxShapes.cpp
   src/Mesh.cpp
   src/Noise.cpp
+  src/Picture.cpp
   src/Png.cpp
   src/Primitives.cpp
   src/Scene.cpp

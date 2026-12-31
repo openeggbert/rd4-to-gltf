@@ -25,6 +25,8 @@ struct ConvertOptions {
     std::map<std::string, std::string> fontFiles;
     std::vector<std::string> fontDirectories;
     bool systemFonts = true;
+    std::vector<std::string> textureDirectories;             // for the pictures of MAX scenes
+    std::map<std::string, std::string> textureFiles;         // the same by name
     std::string name;
 };
 
