@@ -97,6 +97,7 @@ private:
         e["ambient"] = scene_.ambient;
         e["backdrop"] = scene_.background;
         e["environment"] = V3{};
+        if (opt_.ambientGlow) e["ambientInMaterials"] = 1.0;
     }
 
     // ---- nodes --------------------------------------------------------------------------------
@@ -187,7 +188,7 @@ private:
         if (on && !on->bytes.get<uint16_t>(0)) return false;
         auto colour = [&](double t) { return p.colour(0, t, {1, 1, 1}) * p.number(1, t, 1); };
         auto brightest = [](V3 c) { return std::max({c.x, c.y, c.z}); };
-        V3 c = linear(colour(rest_));
+        V3 c = linear(colour(rest_), opt_.ambientGlow ? scene_.ambient : V3{});
         double strongest = brightest(c), perStrength = kPi;
         if (strongest <= 0) return false;         // MAX's lights can take light away; glTF's cannot
         Json j = Json::object();
@@ -763,10 +764,20 @@ private:
         pbr["baseColorFactor"] = Json::array({factor.x, factor.y, factor.z, alpha});
         if (alpha < 0.999) j["alphaMode"] = "BLEND";
         if (m.twoSided || !closed || alpha < 0.999) j["doubleSided"] = true;
-        V3 glow = m.glowColour ? linear(*m.glowColour) : picture ? V3{linear(m.glow), linear(m.glow), linear(m.glow)} : linear(m.diffuse * m.glow);
+        V3 glow = m.glowColour ? *m.glowColour : picture ? V3{m.glow, m.glow, m.glow} : m.diffuse * m.glow;
+        if (opt_.ambientGlow) {
+            // The material has a colour of its own for the ambient light. Where it has a picture,
+            // that is darker as much as the colour is than the diffuse one.
+            double all = m.diffuse.x + m.diffuse.y + m.diffuse.z, whole = all > 0 ? (m.ambient.x + m.ambient.y + m.ambient.z) / all : 0;
+            if (picture && m.glowColour && length(*m.glowColour) > 0.002) warn("the ambient light on \"" + m.name + "\" is left out");
+            else
+                for (int k = 0; k < 3; ++k)
+                    glow[k] += lit * scene_.ambient[k] * (!picture ? m.ambient[k] : m.diffuse[k] > 0.01 ? m.ambient[k] / m.diffuse[k] : whole);
+        }
+        glow = linear(glow);
         if (length(glow) > 1e-6) {
             j["emissiveFactor"] = V3{std::min(glow.x, 1.0), std::min(glow.y, 1.0), std::min(glow.z, 1.0)};
-            if (picture && !m.glowColour) j["emissiveTexture"]["index"] = *picture;
+            if (picture && (!m.glowColour || length(*m.glowColour) <= 0.002)) j["emissiveTexture"]["index"] = *picture;
         }
         // The highlight is a power of the cosine between the normal and the half vector.
         double n = 4 * std::pow(2, 10 * std::clamp(m.glossiness, 0.0, 1.0));

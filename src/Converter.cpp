@@ -26,6 +26,7 @@ public:
 
     ConvertReport run() {
         chooseTimes();
+        readAmbient();
         Json& asset = doc_.root["asset"];
         asset["version"] = "2.0";
         asset["generator"] = "rd4-to-gltf";
@@ -61,6 +62,50 @@ private:
     void warn(const std::string& text) {
         if (warned_.insert(text).second) report_.warnings.push_back(text);
     }
+
+    // ---- light from everywhere ----------------------------------------------------------------
+
+    // Ray Dream's ambient light is weaker where a surface turns away from the camera: by 0.75 + 0.25 n.v.
+    // Emission cannot do that; this is the mean over a sphere.
+    static constexpr double kFacing = 0.75 + 0.25 * 2 / 3;
+
+    struct Ambient {
+        const Chunk* chunk = nullptr;
+        Track colours, strengths;
+        bool varies = false;
+
+        V3 at(double t) const {
+            if (!chunk) return {};
+            Numbers v = colours ? colours.sample(t) : *chunk->numbers("colo");
+            if (v.size() < 3) v.assign(3, 0);
+            double b = strengths ? strengths.scalar(t) : chunk->number("brig", 1);
+            return V3{v[0] * b, v[1] * b, v[2] * b};
+        }
+        std::vector<double> keys() const {
+            std::vector<double> out;
+            for (auto* track : {&colours, &strengths})
+                for (auto& k : track->keys) out.push_back(k.time);
+            return out;
+        }
+    };
+
+    void readAmbient() {
+        const Chunk* reff = scene_.root.chunk("reff");
+        if (!reff) return;
+        const Chunk* own = reff->path({"ambi", "cobr"});
+        if (auto v = own ? own->numbers("colo") : std::nullopt; v && v->size() >= 3) {
+            const Chunk* ac = own->chunk("ACom");
+            ambient_.chunk = own;
+            ambient_.colours = readTrack(ac ? ac->chunk("colo") : nullptr), ambient_.strengths = readTrack(ac ? ac->chunk("brig") : nullptr);
+            ambient_.varies = ambient_.colours.varies() || ambient_.strengths.varies();
+        }
+        // What reflecting surfaces show where they do not meet another object.
+        const Chunk* back = reff->path({"back", "colo"});
+        auto v = back ? back->numbers("colo") : std::nullopt;
+        environment_ = v && v->size() >= 3 ? V3{(*v)[0], (*v)[1], (*v)[2]} : V3{1, 1, 1};
+    }
+    // The part of it that goes into the materials.
+    V3 share(double t) const { return opt_.ambientGlow ? ambient_.at(t) * kFacing : V3{}; }
 
     // ---- time --------------------------------------------------------------------------------
 
@@ -304,7 +349,7 @@ private:
             auto v = k->numbers("colo");
             if (colours) v = colours.sample(t);
             V3 c = v && v->size() >= 3 ? V3{(*v)[0], (*v)[1], (*v)[2]} : V3{1, 1, 1};
-            return linear(c * (strengths ? strengths.scalar(t) : k->number("brit", 1)));
+            return linear(c * (strengths ? strengths.scalar(t) : k->number("brit", 1)), share(t));
         };
         auto brightest = [](V3 c) { return std::max({c.x, c.y, c.z}); };
         V3 c = light(rest_);
@@ -333,9 +378,10 @@ private:
         j["intensity"] = strongest * perStrength;
         doc_.useExtension("KHR_lights_punctual");
         size_t index = doc_.root["extensions"]["KHR_lights_punctual"]["lights"].push(std::move(j));
-        if (colours.varies() || strengths.varies()) {
+        if (colours.varies() || strengths.varies() || (opt_.ambientGlow && ambient_.varies)) {
             std::vector<double> times = keyedTimes(colours), more = keyedTimes(strengths);
             if (more.size() > times.size()) times = more;
+            if (opt_.ambientGlow && ambient_.varies) times = sampleTimes(ambient_.keys(), kTicksPerSecond / std::max(opt_.samplesPerSecond, 0.1));
             std::string pointer = "/extensions/KHR_lights_punctual/lights/" + std::to_string(index);
             pointerAnimation(pointer + "/color", times, [&](double t) {
                 V3 v = light(t);
@@ -392,7 +438,10 @@ private:
 
     void effects(Json& s) {
         const Chunk* reff = scene_.root.chunk("reff");
-        if (!reff) return;
+        if (!reff) {
+            if (opt_.ambientGlow) s["extras"]["rayDream"]["environment"] = environment_, s["extras"]["rayDream"]["ambientInMaterials"] = kFacing;
+            return;
+        }
         auto colour = [&](std::initializer_list<std::string_view> path, const char* strength) -> std::optional<V3> {
             const Chunk* c = reff->path(path);
             auto v = c ? c->numbers("colo") : std::nullopt;
@@ -400,24 +449,17 @@ private:
             return V3{(*v)[0], (*v)[1], (*v)[2]} * (strength ? c->number(strength, 1) : 1);
         };
         Json e = Json::object();
-        if (auto c = colour({"ambi", "cobr"}, "brig")) {
-            const Chunk* own = reff->path({"ambi", "cobr"});
-            const Chunk* ac = own->chunk("ACom");
-            Track colours = readTrack(ac ? ac->chunk("colo") : nullptr), strengths = readTrack(ac ? ac->chunk("brig") : nullptr);
-            auto ambient = [&](double t) {
-                Numbers v = colours ? colours.sample(t) : *own->numbers("colo");
-                if (v.size() < 3) v.assign(3, 0);
-                double b = strengths ? strengths.scalar(t) : own->number("brig", 1);
-                return Numbers{v[0] * b, v[1] * b, v[2] * b};
-            };
-            Numbers now = ambient(rest_);
-            e["ambient"] = V3{now[0], now[1], now[2]};
-            if (colours.varies() || strengths.varies())
-                extraKeys(e, sampleTimes({}, kTicksPerSecond / 10), {"ambient"}, [&](double t) { return std::vector<Numbers>{ambient(t)}; });
+        if (ambient_.chunk) {
+            e["ambient"] = ambient_.at(rest_);
+            if (ambient_.varies)
+                extraKeys(e, sampleTimes({}, kTicksPerSecond / 10), {"ambient"}, [&](double t) {
+                    V3 a = ambient_.at(t);
+                    return std::vector<Numbers>{Numbers{a.x, a.y, a.z}};
+                });
         }
         if (auto c = colour({"drop", "colo"}, nullptr)) e["backdrop"] = *c;
-        // What reflecting surfaces show where they do not meet another object.
-        e["environment"] = colour({"back", "colo"}, nullptr).value_or(V3{1, 1, 1});
+        e["environment"] = environment_;
+        if (opt_.ambientGlow) e["ambientInMaterials"] = kFacing;
         if (e.size()) s["extras"]["rayDream"] = std::move(e);
     }
 
@@ -728,6 +770,9 @@ private:
     // The values of a surface's constant channels in glTF's terms.
     struct Finish {
         V3 colour, factor, glow;
+        // As displayed: the ambient light that falls on the colour, the surroundings that it
+        // reflects, and all that does not depend on the colour.
+        V3 ambient, reflected, constant;
         double alpha = 1, roughness = 1, highlight = 0, shininess = 0, reflection = 0;
         double facing = 0;               // the reflectance at normal incidence
 
@@ -737,15 +782,20 @@ private:
         }
     };
 
-    static Finish finish(const Surface& surface, bool primaryOnly) {
+    Finish finish(const Surface& surface, bool primaryOnly, double time) const {
         auto value = [&](Channel c) { return flatValue(surface, c, primaryOnly); };
         Finish f;
         f.colour = value(kColour), f.factor = linear(f.colour);
-        V3 glow = linear(value(kGlow));
+        f.reflection = std::clamp(value(kReflection).x, 0.0, 1.0);
+        // What shines by itself. The surroundings that it would reflect count as such when the
+        // ambient light does.
+        f.ambient = share(time) * (1 - f.reflection);
+        if (opt_.ambientGlow) f.reflected = environment_ * f.reflection;
+        f.constant = value(kGlow) + f.reflected;
+        V3 glow = linear(f.constant + f.colour * f.ambient);
         f.glow = {std::min(glow.x, 1.0), std::min(glow.y, 1.0), std::min(glow.z, 1.0)};
         f.alpha = 1 - std::clamp(value(kTransparency).x, 0.0, 1.0);
         f.highlight = value(kHighlight).x, f.shininess = value(kShininess).x;
-        f.reflection = std::clamp(value(kReflection).x, 0.0, 1.0);
         f.roughness = roughnessOf(f.highlight, f.shininess);
         // Ray Dream mixes the surroundings into a reflecting surface and adds the highlight. Both
         // are the reflectance at normal incidence here, which mixes the same way.
@@ -757,6 +807,21 @@ private:
             f.roughness = 0.05;
         }
         return f;
+    }
+
+    // The glow of each texel with the ambient light on its colour.
+    static Image lit(const Image& colour, const std::optional<Image>& glow, const Finish& f) {
+        const Image& size = glow ? *glow : colour;
+        Image out(size.width, size.height, 3);
+        for (int y = 0; y < out.height; ++y)
+            for (int x = 0; x < out.width; ++x)
+                for (int k = 0; k < 3; ++k) {
+                    double own = colour.data.empty() ? f.colour[k] : colour.at(x, y)[k] / 255.0;
+                    // The constant part holds the glow only where that has no picture.
+                    double add = glow ? glow->at(x, y)[k] / 255.0 + f.reflected[k] : f.constant[k];
+                    out.at(x, y)[k] = uint8_t(std::lround(std::clamp(add + own * f.ambient[k], 0.0, 1.0) * 255));
+                }
+        return out;
     }
 
     Skin skin(const Mesh& mesh, int part, const Surface& surface, V3 stretch, const Chunk* instanceShader,
@@ -810,12 +875,15 @@ private:
             return s;
         }
 
-        Finish now = finish(surface, primaryOnly);
+        Finish now = finish(surface, primaryOnly, rest_);
         std::vector<double> times;
         std::vector<Finish> later;
-        if (!surface.keys.empty() && to_ > from_) {
-            times = sampleTimes(surface.keys, kTicksPerSecond / std::max(opt_.samplesPerSecond, 0.1));
-            for (double t : times) later.push_back(finish(shaders_.read(instanceShader, masterShader, t), primaryOnly));
+        std::vector<double> keys = surface.keys;
+        if (opt_.ambientGlow && ambient_.varies)
+            for (double t : ambient_.keys()) keys.push_back(t);
+        if (!keys.empty() && to_ > from_) {
+            times = sampleTimes(keys, kTicksPerSecond / std::max(opt_.samplesPerSecond, 0.1));
+            for (double t : times) later.push_back(finish(shaders_.read(instanceShader, masterShader, t), primaryOnly, t));
         }
         bool blend = now.alpha < 0.999, glossy = now.facing >= 0.001;
         for (auto& f : later) blend = blend || f.alpha < 0.999, glossy = glossy || f.facing >= 0.001;
@@ -841,6 +909,7 @@ private:
             if (cover.set) j["texCoord"] = cover.set;
             return j;
         };
+        bool litTexture = false;           // the colour's picture under the ambient light
         if (skinCover.any) {
             Baked baked = paint(skinCover);
             if (baked.colour) {
@@ -852,6 +921,19 @@ private:
             if (baked.roughness) {
                 pbr["metallicRoughnessTexture"] = reference(*baked.roughness, "roughness", skinCover);
                 roughness = 1;
+            }
+            if (opt_.ambientGlow && baked.colour) {
+                if (!baked.glow && length(now.constant) < 0.002) {
+                    if (length(now.ambient) > 1e-6 || ambient_.varies) {
+                        m["emissiveTexture"] = pbr["baseColorTexture"];
+                        m["emissiveFactor"] = linear(now.ambient);
+                        litTexture = true;
+                    }
+                } else {
+                    baked.glow = lit(*baked.colour, baked.glow, now);
+                }
+            } else if (opt_.ambientGlow && baked.glow) {
+                baked.glow = lit(Image(), baked.glow, now);
             }
             if (baked.glow) {
                 m["emissiveTexture"] = reference(*baked.glow, "glow", skinCover);
@@ -887,7 +969,7 @@ private:
         original["shininess"] = now.shininess;
         original["reflection"] = now.reflection;
         bool colourMoves = !pbr.find("baseColorTexture"), roughnessMoves = !pbr.find("metallicRoughnessTexture");
-        bool glowMoves = !m.find("emissiveTexture");
+        bool glowMoves = !m.find("emissiveTexture") || litTexture;
         if (!later.empty()) {
             auto at = [&](double t) -> const Finish& {
                 return later[std::lower_bound(times.begin(), times.end(), t) - times.begin()];
@@ -906,7 +988,7 @@ private:
                 pointerAnimation(pointer + "/pbrMetallicRoughness/roughnessFactor", times, [&](double t) { return Numbers{at(t).roughness}; }, 2e-3);
             if (glowMoves)
                 pointerAnimation(pointer + "/emissiveFactor", times, [&](double t) {
-                    V3 g = at(t).glow;
+                    V3 g = litTexture ? linear(at(t).ambient) : at(t).glow;
                     return Numbers{g.x, g.y, g.z};
                 }, 2e-3);
             if (glossy)
@@ -929,6 +1011,8 @@ private:
     FontLibrary fonts_;
     ConvertReport report_;
     double rest_ = 0;
+    Ambient ambient_;
+    V3 environment_{1, 1, 1};
     std::optional<V3> centre_;
     std::set<std::string> warned_;
     std::map<const Chunk*, size_t> fogs_;

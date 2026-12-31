@@ -54,6 +54,11 @@ def srgb(c):
     return np.where(c <= 0.0031308, c * 12.92, 1.055 * c ** (1 / 2.4) - 0.055)
 
 
+def linear(c):
+    c = np.maximum(np.asarray(c, float), 0)
+    return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+
+
 def quat(q):
     x, y, z, w = q
     return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
@@ -255,6 +260,11 @@ def render(g, size, time=0.0, camera=None, samples=3, lit=True, shadows=True, of
     lighting.orthographic = ortho
     lighting.ambient[:] = extras.get('ambient', [0, 0, 0])
     lighting.environment[:] = extras.get('environment', [1, 1, 1])
+    # --ambient-glow: these are part of the emission, and the lights are weaker by as much.
+    baked = np.zeros(3)
+    if 'ambientInMaterials' in extras:
+        baked = np.array(extras.get('ambient', [0, 0, 0])) * extras['ambientInMaterials']
+        lighting.ambient[:] = lighting.environment[:] = [0, 0, 0]
     lights = g.json.get('extensions', {}).get('KHR_lights_punctual', {}).get('lights', [])
     for i, n in enumerate(g.nodes):
         ref = n.get('extensions', {}).get('KHR_lights_punctual')
@@ -273,7 +283,9 @@ def render(g, size, time=0.0, camera=None, samples=3, lit=True, shadows=True, of
             strength /= max(original(l).get('distance', 1) ** 2, 1e-9)
             if l['type'] == 'spot':
                 out.cosInner, out.cosOuter = math.cos(l['spot']['innerConeAngle']), math.cos(l['spot']['outerConeAngle'])
-        out.colour[:] = list(srgb(np.array(l['color']) * strength))
+        colour = np.array(l['color']) * strength
+        # The converter makes them alike where the light falls at a cosine of 0.65.
+        out.colour[:] = list((srgb(colour * 0.65 + linear(baked)) - baked) / 0.65 if baked.any() else srgb(colour))
         out.shadow = original(l).get('shadow', 1)
         lighting.count += 1
     if not lit:

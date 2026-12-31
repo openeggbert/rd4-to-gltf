@@ -21,6 +21,7 @@ struct ConvertOptions {
     double samplesPerSecond = 30;
     double time = -1;               // seconds: the pose to export (with "animations" off: only that)
     int textureSize = 1024;
+    bool ambientGlow = false;       // the ambient light as emission, for viewers without an environment
     Detail detail;
     std::map<std::string, std::string> fontFiles;
     std::vector<std::string> fontDirectories;

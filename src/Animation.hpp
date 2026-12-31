@@ -16,6 +16,12 @@ inline double linear(double c) {
     return c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4);
 }
 inline V3 linear(V3 c) { return {linear(c.x), linear(c.y), linear(c.z)}; }
+// Of a lamp whose light comes on top of other light. The programs add what is displayed, glTF adds
+// amounts, which is brighter where the light falls at an angle: alike where the cosine is kAlike.
+constexpr double kAlike = 0.65;
+inline V3 linear(V3 c, V3 under) {
+    return under == V3{} ? linear(c) : (linear(under + c * kAlike) - linear(under)) * (1 / kAlike);
+}
 
 struct Pose {
     V3 translation;

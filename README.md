@@ -79,7 +79,10 @@ files have no lights and cameras of their own that would be converted.
   white, which is π in glTF's units. Blender divides these by 683 unless *Lighting Mode* is set to
   *Unitless* in its import dialog.
 * **Ambient light** is not part of glTF: add a uniform environment with the strength in
-  `scenes[0].extras.rayDream.ambient`, or shadows will be black.
+  `scenes[0].extras.rayDream.ambient` (or `studioMax`), or shadows will be black. For viewers without an
+  environment there is `--ambient-glow`: it writes the ambient light into the materials as emission,
+  and adjusts the lamps so that lit surfaces stay close to the original. Do not use it where
+  the viewer adds light of its own; everything is lit twice then.
 * `KHR_animation_pointer` is not known to every viewer; those that lack it show the state at the
   start.
 

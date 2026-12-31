@@ -37,6 +37,8 @@ directories; directories are searched and their layout is kept.
   --hidden               include the objects that Ray Dream does not render
   --z-up                 keep Ray Dream's axes (glTF's viewers expect Y up)
   --scale S              scale the whole scene
+  --ambient-glow         write the ambient light into the materials, as a glow, for viewers
+                         that have no surroundings; the lights are adjusted to it
   --texture-size N       the longer side of baked textures (1024)
   --segments N           the segments around spheres, cylinders and cones (64)
   --path-steps N         rings a path segment of a free form (16)
@@ -123,6 +125,7 @@ int main(int argc, char** argv) {
             else if (a == "--hidden") options.hidden = true;
             else if (a == "--z-up") options.zUp = true;
             else if (a == "--scale") options.scale = number(1e-9, 1e9);
+            else if (a == "--ambient-glow") options.ambientGlow = true;
             else if (a == "--texture-size") options.textureSize = int(number(16, 8192));
             else if (a == "--segments") options.detail.roundSegments = int(number(4, 1024)) / 2 * 2;
             else if (a == "--path-steps") options.detail.pathSteps = int(number(1, 256));

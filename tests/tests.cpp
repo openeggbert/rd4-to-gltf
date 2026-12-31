@@ -136,13 +136,52 @@ void materials() {
     CHECK(r.says("\"reflection\":0.2"));
 }
 
+// Two by two pixels: red, green / blue, white; uncompressed tiles do not occur, so runs of PackBits.
+const std::string kPicture = "SUBT {\nIMAP {\nROBJ {\nIDEN {\nREFN 5\nTIME \"1\"\n}\nDATA {\nstor 0\nw 2\nh 2\ndpth 32\ntils 2,2\nTDTA {\n"
+                             "TILE $FFFFFFFF\r03FF0000FF0300FF00FF030000FFFF$\n}\n}\n}\n}\n}\n";
+const std::string kMap = "smap {\nMInf {\ntile 0\nseam 0\ncnth 1\ncntv 1\nflph 0\nflpv 0\nrotc 0\nintp 1\ninvC 0\n}\nprkd 0\nCMAp {\nIMAP 0\n"
+                         "MDTA {\nREFN 5\nTIME \"1\"\n}\n}\nwhit 0\n}\n";
+
+void ambientGlow() {
+    std::string sun = "li {\nlite {\ndist {\ncolo 1,1,1\nbrit 0.5\nshad 1\nshdw 1\n}\n}\nnm \"Sun\"\ntran {\npo 0,0,9\n}\n}\n";
+    auto with = [&](const std::string& ambient, const std::string& back, const std::string& paint, int end = 0) {
+        return "reff {\nambi {\ncobr {\n" + ambient + "}\n}\nback {\ncolo {\ncolo " + back + "\n}\n}\n}\n" +
+               scene(primitive("cube", "Q"), instance("Q", "Q", "po 0,0,0\n", paint) + sun, kPicture, end);
+    };
+    ConvertOptions options;
+    options.ambientGlow = true;
+    auto linear = [](double c) { return std::pow((c + 0.055) / 1.055, 2.4); };
+    const double share = 0.75 + 0.5 / 3;
+    std::string still = "colo 0.5,0.5,0.5\nbrig 0.8\n";
+
+    auto plain = run(with(still, "0,0,0", shader(colour("1,0.5,0"))));
+    CHECK(!plain.says("emissive") && !plain.says("ambientInMaterials") && plain.says("\"ambient\":[0.4,0.4,0.4]"));
+    auto r = run(with(still, "0,0,0", shader(colour("1,0.5,0"))), options);
+    auto glow = list(r.root()["materials"][0].find("emissiveFactor"));
+    CHECK(glow.size() == 3 && close(glow[0], linear(0.4 * share), 1e-4) && close(glow[1], linear(0.2 * share), 1e-4) && close(glow[2], 0));
+    CHECK(r.says("ambientInMaterials"));
+    double under = linear(0.4 * share), lamp = list(r.root()["extensions"]["KHR_lights_punctual"]["lights"][0].find("intensity")).at(0) / 3.14159265;
+    CHECK(close(under + 0.65 * lamp, linear(0.4 * share + 0.65 * 0.5), 1e-3));
+    // A reflecting surface shows its surroundings instead of a part of its colour.
+    auto mirror = run(with(still, "1,1,0", shader(colour("1,0.5,0"), 0, 0, 0.25)), options);
+    glow = list(mirror.root()["materials"][0].find("emissiveFactor"));
+    CHECK(glow.size() == 3 && close(glow[0], linear(0.4 * share * 0.75 + 0.25), 1e-4) && close(glow[2], 0));
+
+    // Under a picture the same picture glows; with something added it takes one of its own.
+    auto p = run(with(still, "0,0,0", shader(kMap)), options);
+    Json& m = p.root()["materials"][0];
+    CHECK(m.find("emissiveTexture") && list(m["emissiveTexture"].find("index")) == list(m["pbrMetallicRoughness"]["baseColorTexture"].find("index")));
+    CHECK(close(list(m.find("emissiveFactor")).at(0), linear(0.4 * share), 1e-4) && p.report.textures == 1);
+    CHECK(run(with(still, "1,1,1", shader(kMap, 0, 0, 0.25)), options).report.textures == 2);
+
+    // Ambient light that changes makes the materials and the lamps change.
+    std::string moving = "colo 0.5,0.5,0.5\nbrig 1\nACom {\nbrig {\ntime 0\nBRIG 1\nvoid 0\ntime 1800\nBRIG 0\nvoid 0\n}\n}\n";
+    auto a = run(with(moving, "0,0,0", shader(kMap), 1800), options);
+    CHECK(a.says("/materials/0/emissiveFactor") && a.says("/extensions/KHR_lights_punctual/lights/0/intensity"));
+}
+
 void pictures() {
-    // Two by two pixels: red, green / blue, white; uncompressed tiles do not occur, so runs of PackBits.
-    std::string image = "SUBT {\nIMAP {\nROBJ {\nIDEN {\nREFN 5\nTIME \"1\"\n}\nDATA {\nstor 0\nw 2\nh 2\ndpth 32\ntils 2,2\nTDTA {\n"
-                        "TILE $FFFFFFFF\r03FF0000FF0300FF00FF030000FFFF$\n}\n}\n}\n}\n}\n";
-    std::string map = "smap {\nMInf {\ntile 0\nseam 0\ncnth 1\ncntv 1\nflph 0\nflpv 0\nrotc 0\nintp 1\ninvC 0\n}\nprkd 0\nCMAp {\nIMAP 0\n"
-                      "MDTA {\nREFN 5\nTIME \"1\"\n}\n}\nwhit 0\n}\n";
-    auto r = run(scene(primitive("cube", "Q"), instance("Q", "Q", "po 0,0,0\n", shader(map)), image));
+    auto r = run(scene(primitive("cube", "Q"), instance("Q", "Q", "po 0,0,0\n", shader(kMap)), kPicture));
     CHECK(r.report.textures >= 1);
     CHECK(r.says("baseColorTexture"));
     CHECK(r.says("TEXCOORD_0"));
@@ -402,7 +441,7 @@ void files() {
 
 int main() {
     const std::pair<const char*, void (*)()> tests[] = {
-        {"chunks", chunks}, {"primitives", primitives}, {"materials", materials}, {"pictures", pictures}, {"movement", movement},
+        {"chunks", chunks}, {"primitives", primitives}, {"materials", materials}, {"ambient glow", ambientGlow}, {"pictures", pictures}, {"movement", movement},
         {"hidden", hidden}, {"bare instance", bareInstance}, {"cameras and lights", camerasAndLights}, {"free forms", freeForms}, {"first version", firstVersion},
         {"models", models}, {"files", files}};
     for (auto& [name, test] : tests) {
